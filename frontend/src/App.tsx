@@ -1,11 +1,16 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type {
+  EntryType,
   LauncherSettings,
   LauncherStatePayload,
+  MatchCategory,
   RootSummary,
   ScanProgressEvent,
+  SearchFilters,
+  SearchResponse,
+  SearchResult,
   ShortcutStatus,
 } from "./types";
 
@@ -33,6 +38,15 @@ const DEFAULT_SETTINGS: LauncherSettings = {
   },
 };
 
+const EMPTY_FILTERS: SearchFilters = {
+  root_id: null,
+  extension: null,
+  entry_type: null,
+  min_size_bytes: null,
+  max_size_bytes: null,
+  modified_after_ts: null,
+};
+
 type ViewMode = "launcher" | "folders" | "settings";
 
 interface QuickAction {
@@ -49,9 +63,48 @@ function formatTimestamp(ts: number | null): string {
   return new Date(ts * 1000).toLocaleString();
 }
 
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) {
+    return `${bytes} B`;
+  }
+  if (bytes < 1024 * 1024) {
+    return `${(bytes / 1024).toFixed(1)} KB`;
+  }
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function formatCategory(cat: MatchCategory): string {
+  switch (cat) {
+    case "exact_filename":
+      return "Exact Name";
+    case "filename_prefix":
+      return "Prefix";
+    case "filename_substring":
+      return "Filename";
+    case "relative_path":
+      return "Path";
+    case "full_text":
+      return "Content";
+    case "metadata_filter":
+      return "Filter";
+  }
+}
+
+function renderHighlightedSnippet(snippet: string) {
+  const parts = snippet.split(/(\[[^\]]+\])/g);
+  return parts.map((part, idx) => {
+    if (part.startsWith("[") && part.endsWith("]") && part.length > 2) {
+      return <mark key={idx}>{part.slice(1, -1)}</mark>;
+    }
+    return <Fragment key={idx}>{part}</Fragment>;
+  });
+}
+
 export function App() {
   const inputRef = useRef<HTMLInputElement>(null);
   const [query, setQuery] = useState("");
+  const [filters, setFilters] = useState<SearchFilters>(EMPTY_FILTERS);
+  const [extInput, setExtInput] = useState("");
   const [view, setView] = useState<ViewMode>("launcher");
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [settings, setSettings] = useState<LauncherSettings>(DEFAULT_SETTINGS);
@@ -60,10 +113,24 @@ export function App() {
   const [roots, setRoots] = useState<RootSummary[]>([]);
   const [manualPath, setManualPath] = useState("");
   const [rootError, setRootError] = useState<string | null>(null);
+  const [searchResults, setSearchResults] = useState<SearchResult[]>([]);
+  const [searchMeta, setSearchMeta] = useState<{
+    total: number;
+    ms: number;
+  } | null>(null);
+  const [searching, setSearching] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const [actionFeedback, setActionFeedback] = useState<string | null>(null);
   const [shortcutStatus, setShortcutStatus] = useState<ShortcutStatus>({
     kind: "registering",
   });
   const [feedback, setFeedback] = useState<string | null>(null);
+
+  const hasActiveSearch =
+    query.trim().length > 0 ||
+    filters.root_id !== null ||
+    filters.entry_type !== null ||
+    (filters.extension !== null && filters.extension.trim().length > 0);
 
   const focusSearch = useCallback(() => {
     requestAnimationFrame(() => {
@@ -88,24 +155,21 @@ export function App() {
     });
   }, []);
 
-  const addRootByPath = useCallback(
-    (path: string) => {
-      const trimmed = path.trim();
-      if (!trimmed) {
-        return;
-      }
-      setRootError(null);
-      void invoke<RootSummary>("add_root", { path: trimmed })
-        .then((added) => {
-          setManualPath("");
-          setRoots((prev) => [...prev, added]);
-        })
-        .catch((err: unknown) => {
-          setRootError(String(err));
-        });
-    },
-    []
-  );
+  const addRootByPath = useCallback((path: string) => {
+    const trimmed = path.trim();
+    if (!trimmed) {
+      return;
+    }
+    setRootError(null);
+    void invoke<RootSummary>("add_root", { path: trimmed })
+      .then((added) => {
+        setManualPath("");
+        setRoots((prev) => [...prev, added]);
+      })
+      .catch((err: unknown) => {
+        setRootError(String(err));
+      });
+  }, []);
 
   const pickAndAddFolder = useCallback(() => {
     setRootError(null);
@@ -119,6 +183,41 @@ export function App() {
         setRootError(String(err));
       });
   }, [addRootByPath]);
+
+  const handleOpenResult = useCallback((path: string) => {
+    setActionFeedback(null);
+    void invoke("open_result_path", { path }).catch((err: unknown) => {
+      setActionFeedback(String(err));
+    });
+  }, []);
+
+  const handleRevealResult = useCallback((path: string) => {
+    setActionFeedback(null);
+    void invoke("reveal_result_path", { path }).catch((err: unknown) => {
+      setActionFeedback(String(err));
+    });
+  }, []);
+
+  const handleOpenFolder = useCallback((path: string) => {
+    setActionFeedback(null);
+    void invoke("open_result_folder", { path }).catch((err: unknown) => {
+      setActionFeedback(String(err));
+    });
+  }, []);
+
+  const handleCopyPath = useCallback((path: string) => {
+    setActionFeedback(null);
+    void invoke<string>("copy_result_path", { path })
+      .then(async (validated) => {
+        if (navigator.clipboard) {
+          await navigator.clipboard.writeText(validated);
+        }
+        setActionFeedback(`Copied: ${validated}`);
+      })
+      .catch((err: unknown) => {
+        setActionFeedback(String(err));
+      });
+  }, []);
 
   const quickActions: QuickAction[] = useMemo(
     () => [
@@ -175,15 +274,19 @@ export function App() {
     void listen<string>("shortcut-activated", () => {
       setView("launcher");
       focusSearch();
-    }).then((fn) => {
-      unlistenActivated = fn;
-    }).catch(() => {});
+    })
+      .then((fn) => {
+        unlistenActivated = fn;
+      })
+      .catch(() => {});
 
     void listen<ShortcutStatus>("shortcut-status", (event) => {
       setShortcutStatus(event.payload);
-    }).then((fn) => {
-      unlistenStatus = fn;
-    }).catch(() => {});
+    })
+      .then((fn) => {
+        unlistenStatus = fn;
+      })
+      .catch(() => {});
 
     void listen<ScanProgressEvent>("scan-progress", (event) => {
       const p = event.payload;
@@ -200,12 +303,18 @@ export function App() {
             : r
         )
       );
-      if (p.status === "completed" || p.status === "failed" || p.status === "paused") {
+      if (
+        p.status === "completed" ||
+        p.status === "failed" ||
+        p.status === "paused"
+      ) {
         refreshRoots();
       }
-    }).then((fn) => {
-      unlistenProgress = fn;
-    }).catch(() => {});
+    })
+      .then((fn) => {
+        unlistenProgress = fn;
+      })
+      .catch(() => {});
 
     return () => {
       window.removeEventListener("focus", onWindowFocus);
@@ -214,6 +323,43 @@ export function App() {
       unlistenProgress?.();
     };
   }, [focusSearch, refreshRoots]);
+
+  useEffect(() => {
+    if (view !== "launcher" || !hasActiveSearch) {
+      setSearchResults([]);
+      setSearchMeta(null);
+      setSearching(false);
+      setSearchError(null);
+      return;
+    }
+
+    setSearching(true);
+    setSearchError(null);
+    const timer = window.setTimeout(() => {
+      void invoke<SearchResponse>("search", {
+        query,
+        filters,
+        limit: 50,
+      })
+        .then((resp) => {
+          setSearchResults(resp.results);
+          setSearchMeta({
+            total: resp.total_hits,
+            ms: resp.query_time_ms,
+          });
+          setSelectedIndex(0);
+        })
+        .catch((err: unknown) => {
+          setSearchError(String(err));
+          setSearchResults([]);
+        })
+        .finally(() => {
+          setSearching(false);
+        });
+    }, 120);
+
+    return () => window.clearTimeout(timer);
+  }, [filters, hasActiveSearch, query, view]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -235,6 +381,11 @@ export function App() {
         if (view !== "launcher") {
           setView("launcher");
           focusSearch();
+        } else if (hasActiveSearch) {
+          setQuery("");
+          setFilters(EMPTY_FILTERS);
+          setExtInput("");
+          setSelectedIndex(0);
         } else {
           hideLauncher();
         }
@@ -245,23 +396,46 @@ export function App() {
         return;
       }
 
+      const listLen = hasActiveSearch
+        ? searchResults.length
+        : quickActions.length;
+      if (listLen === 0) {
+        return;
+      }
+
       if (event.key === "ArrowDown") {
         event.preventDefault();
-        setSelectedIndex((prev) => (prev + 1) % quickActions.length);
+        setSelectedIndex((prev) => (prev + 1) % listLen);
       } else if (event.key === "ArrowUp") {
         event.preventDefault();
-        setSelectedIndex(
-          (prev) => (prev - 1 + quickActions.length) % quickActions.length
-        );
-      } else if (event.key === "Enter" && query.trim().length === 0) {
-        event.preventDefault();
-        quickActions[selectedIndex]?.run();
+        setSelectedIndex((prev) => (prev - 1 + listLen) % listLen);
+      } else if (event.key === "Enter") {
+        if (hasActiveSearch) {
+          const hit = searchResults[selectedIndex];
+          if (hit) {
+            event.preventDefault();
+            handleOpenResult(hit.absolute_path);
+          }
+        } else {
+          event.preventDefault();
+          quickActions[selectedIndex]?.run();
+        }
       }
     };
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [focusSearch, hideLauncher, query, quickActions, selectedIndex, settings, view]);
+  }, [
+    focusSearch,
+    handleOpenResult,
+    hasActiveSearch,
+    hideLauncher,
+    quickActions,
+    searchResults,
+    selectedIndex,
+    settings,
+    view,
+  ]);
 
   const handleSaveSettings = (event: React.FormEvent) => {
     event.preventDefault();
@@ -295,7 +469,7 @@ export function App() {
               setView("launcher");
             }
           }}
-          placeholder="Describe what you're looking for..."
+          placeholder="Search files, folders, or contents (e.g. syllabus ext:pdf)..."
           aria-label="Search query"
           autoFocus
         />
@@ -323,46 +497,186 @@ export function App() {
         </button>
       </header>
 
+      {view === "launcher" ? (
+        <div className="filter-bar">
+          <select
+            className="filter-select"
+            aria-label="Filter by root"
+            value={filters.root_id ?? ""}
+            onChange={(e) =>
+              setFilters({
+                ...filters,
+                root_id: e.target.value ? Number(e.target.value) : null,
+              })
+            }
+          >
+            <option value="">All Roots</option>
+            {roots.map((r) => (
+              <option key={r.id} value={r.id}>
+                {r.display_name}
+              </option>
+            ))}
+          </select>
+
+          <select
+            className="filter-select"
+            aria-label="Filter by type"
+            value={filters.entry_type ?? ""}
+            onChange={(e) =>
+              setFilters({
+                ...filters,
+                entry_type: (e.target.value || null) as EntryType | null,
+              })
+            }
+          >
+            <option value="">All Types</option>
+            <option value="file">Files</option>
+            <option value="directory">Folders</option>
+          </select>
+
+          <input
+            className="filter-input"
+            type="text"
+            value={extInput}
+            onChange={(e) => {
+              const v = e.target.value;
+              setExtInput(v);
+              setFilters({
+                ...filters,
+                extension: v.trim() ? v.trim() : null,
+              });
+            }}
+            placeholder="ext (pdf, rs…)"
+            aria-label="Filter by extension"
+          />
+
+          <span className="filter-meta">
+            {searching
+              ? "Searching…"
+              : searchMeta
+                ? `${searchMeta.total} hit(s) • ${searchMeta.ms.toFixed(1)} ms`
+                : ""}
+          </span>
+        </div>
+      ) : null}
+
       <main className="launcher-body">
         {view === "launcher" ? (
           <>
-            {roots.length === 0 ? (
-              <div className="notice-box">
-                <strong>No folders selected yet:</strong> Findora only indexes
-                directories you explicitly choose. Open{" "}
-                <strong>Manage Indexed Folders</strong> to add your first
-                folder.
-              </div>
+            {actionFeedback ? (
+              <div className="notice-box">{actionFeedback}</div>
             ) : null}
 
-            {query.trim().length > 0 ? (
-              <div className="notice-box">
-                <strong>{totalFiles} files discovered</strong> across{" "}
-                {roots.length} root(s). Full-text and semantic retrieval will be
-                enabled in Phases 3–4.
-              </div>
+            {searchError ? (
+              <div className="notice-box error">{searchError}</div>
             ) : null}
 
-            {shortcutStatus.kind === "unavailable" ? (
-              <div className="notice-box">
-                <strong>Wayland Global Shortcut Unavailable:</strong>{" "}
-                {shortcutStatus.reason}. Configure a manual KDE shortcut running{" "}
-                <code>findora-desktop --activate</code>.
-              </div>
-            ) : null}
+            {hasActiveSearch ? (
+              searching && searchResults.length === 0 ? (
+                <div className="notice-box">Searching local index…</div>
+              ) : searchResults.length === 0 ? (
+                <div className="notice-box">
+                  No matching files or content found for{" "}
+                  <strong>{query || "selected filters"}</strong>.
+                </div>
+              ) : (
+                <ul className="result-list" aria-label="Search results">
+                  {searchResults.map((item, idx) => (
+                    <li
+                      key={item.entry_id}
+                      className={`result-card${idx === selectedIndex ? " selected" : ""}`}
+                      onClick={() => setSelectedIndex(idx)}
+                      onDoubleClick={() => handleOpenResult(item.absolute_path)}
+                    >
+                      <div className="result-top">
+                        <span className="result-name">{item.name}</span>
+                        <span className={`badge ${item.match_category}`}>
+                          {formatCategory(item.match_category)}
+                        </span>
+                      </div>
+                      <div className="result-path">
+                        {item.root_name}/{item.relative_path} •{" "}
+                        {formatBytes(item.size_bytes)}
+                      </div>
+                      {item.snippet ? (
+                        <div className="result-snippet">
+                          {renderHighlightedSnippet(item.snippet)}
+                        </div>
+                      ) : null}
+                      <div className="result-bottom">
+                        <span>{item.match_reason}</span>
+                        <div
+                          className="result-actions"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <button
+                            type="button"
+                            className="icon-btn"
+                            onClick={() => handleOpenResult(item.absolute_path)}
+                          >
+                            Open
+                          </button>
+                          <button
+                            type="button"
+                            className="icon-btn"
+                            onClick={() =>
+                              handleRevealResult(item.absolute_path)
+                            }
+                          >
+                            Reveal
+                          </button>
+                          <button
+                            type="button"
+                            className="icon-btn"
+                            onClick={() => handleOpenFolder(item.absolute_path)}
+                          >
+                            Folder
+                          </button>
+                          <button
+                            type="button"
+                            className="icon-btn"
+                            onClick={() => handleCopyPath(item.absolute_path)}
+                          >
+                            Copy
+                          </button>
+                        </div>
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              )
+            ) : (
+              <>
+                {roots.length === 0 ? (
+                  <div className="notice-box">
+                    <strong>No folders selected yet:</strong> Open{" "}
+                    <strong>Manage Indexed Folders</strong> to add folders for
+                    offline metadata and full-text search.
+                  </div>
+                ) : null}
 
-            <ul className="action-list" aria-label="Launcher actions">
-              {quickActions.map((action, index) => (
-                <li
-                  key={action.id}
-                  className={`action-item${index === selectedIndex ? " selected" : ""}`}
-                  onClick={action.run}
-                >
-                  <span>{action.label}</span>
-                  <span className="action-hint">{action.hint}</span>
-                </li>
-              ))}
-            </ul>
+                {shortcutStatus.kind === "unavailable" ? (
+                  <div className="notice-box">
+                    <strong>Wayland Global Shortcut Unavailable:</strong>{" "}
+                    {shortcutStatus.reason}. Configure a manual KDE shortcut
+                    running <code>findora-desktop --activate</code>.
+                  </div>
+                ) : null}
+
+                <ul className="action-list" aria-label="Launcher actions">
+                  {quickActions.map((action, index) => (
+                    <li
+                      key={action.id}
+                      className={`action-item${index === selectedIndex ? " selected" : ""}`}
+                      onClick={action.run}
+                    >
+                      <span>{action.label}</span>
+                      <span className="action-hint">{action.hint}</span>
+                    </li>
+                  ))}
+                </ul>
+              </>
+            )}
           </>
         ) : view === "folders" ? (
           <>
@@ -592,7 +906,7 @@ export function App() {
               : "Shortcut unavailable"}
         </span>
         <span>
-          {roots.length} root(s) • {totalFiles} files • Esc hide
+          {roots.length} root(s) • {totalFiles} files • Enter open • Esc hide
         </span>
       </footer>
     </div>

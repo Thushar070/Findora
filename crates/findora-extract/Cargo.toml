@@ -1,0 +1,13 @@
+[package]
+name = "findora-extract"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+findora-common = { path = "../findora-common" }
+findora-storage = { path = "../findora-storage" }
+pdf-extract = "0.12"
+quick-xml = "0.42"
+zip = { version = "9.0.5", default-features = false, features = ["deflate"] }

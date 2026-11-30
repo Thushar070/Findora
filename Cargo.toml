@@ -2,7 +2,9 @@
 resolver = "2"
 members = [
     "crates/findora-common",
+    "crates/findora-extract",
     "crates/findora-filesystem",
+    "crates/findora-search",
     "crates/findora-storage",
     "src-tauri",
 ]

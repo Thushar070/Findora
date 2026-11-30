@@ -1,0 +1,13 @@
+[package]
+name = "findora-search"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+findora-common = { path = "../findora-common" }
+findora-storage = { path = "../findora-storage" }
+
+[dev-dependencies]
+findora-extract = { path = "../findora-extract" }

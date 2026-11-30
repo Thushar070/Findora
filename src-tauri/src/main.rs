@@ -1,15 +1,18 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod actions;
 mod instance;
 mod portal;
 mod scanner;
 
 use ashpd::desktop::file_chooser::SelectedFiles;
 use findora_common::{
-    LauncherSettings, RootSummary, ShortcutStatus, default_database_path, default_settings_path,
-    load_settings, save_settings, validate_shortcut_trigger,
+    LauncherSettings, RootSummary, SearchFilters, SearchResponse, ShortcutStatus,
+    default_database_path, default_settings_path, load_settings, save_settings,
+    validate_shortcut_trigger,
 };
 use findora_filesystem::validate_root_candidate;
+use findora_search::execute_search;
 use findora_storage::Storage;
 use scanner::ScanCoordinator;
 use serde::Serialize;
@@ -264,6 +267,63 @@ fn remove_root(state: State<'_, Arc<AppState>>, root_id: i64) -> Result<(), Stri
     db.remove_root(root_id).map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+fn search(
+    state: State<'_, Arc<AppState>>,
+    query: String,
+    filters: Option<SearchFilters>,
+    limit: Option<usize>,
+) -> Result<SearchResponse, String> {
+    let db = state
+        .storage
+        .lock()
+        .map_err(|_| "storage lock poisoned".to_string())?;
+    execute_search(
+        &db,
+        &query,
+        &filters.unwrap_or_default(),
+        limit.unwrap_or(50),
+    )
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn open_result_path(state: State<'_, Arc<AppState>>, path: String) -> Result<(), String> {
+    let db = state
+        .storage
+        .lock()
+        .map_err(|_| "storage lock poisoned".to_string())?;
+    actions::open_path(&db, &path)
+}
+
+#[tauri::command]
+fn reveal_result_path(state: State<'_, Arc<AppState>>, path: String) -> Result<(), String> {
+    let db = state
+        .storage
+        .lock()
+        .map_err(|_| "storage lock poisoned".to_string())?;
+    actions::reveal_path(&db, &path)
+}
+
+#[tauri::command]
+fn open_result_folder(state: State<'_, Arc<AppState>>, path: String) -> Result<(), String> {
+    let db = state
+        .storage
+        .lock()
+        .map_err(|_| "storage lock poisoned".to_string())?;
+    actions::open_containing_folder(&db, &path)
+}
+
+#[tauri::command]
+fn copy_result_path(state: State<'_, Arc<AppState>>, path: String) -> Result<String, String> {
+    let db = state
+        .storage
+        .lock()
+        .map_err(|_| "storage lock poisoned".to_string())?;
+    let canonical = actions::validate_action_path(&db, &path).map_err(|e| e.to_string())?;
+    Ok(canonical.to_string_lossy().into_owned())
+}
+
 fn present_main_window(app: &AppHandle) {
     let Some(window) = app.get_webview_window("main") else {
         eprintln!("[findora] main window not found during activation");
@@ -350,6 +410,11 @@ fn main() {
             pause_root,
             resume_root,
             remove_root,
+            search,
+            open_result_path,
+            reveal_result_path,
+            open_result_folder,
+            copy_result_path,
         ])
         .setup(move |app| {
             if let Some(listener) = listener {

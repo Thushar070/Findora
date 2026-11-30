@@ -4,12 +4,13 @@
 
 Findora is a fully offline, local-first semantic filesystem search and navigation application for Linux (primary target: Kali Linux Rolling, KDE Plasma 6, Wayland, x86_64).
 
-## Current Status: Phase 2 (Filesystem Discovery & User-Selected Roots)
+## Current Status: Phase 3 (Metadata & Full-Text Search)
 
 Implemented:
 - **Phase 0:** Cargo workspace, React + TypeScript + Vite frontend, CI workflow, and offline/storage/watcher/Wayland feasibility prototypes.
 - **Phase 1:** Global launcher shell with single-instance Unix socket (`--activate` support), XDG Desktop Portal `GlobalShortcuts` integration (`Ctrl+Shift+Space` default), local settings persistence, `Escape` dismissal, and keyboard navigation.
-- **Phase 2:** User-selected indexing roots (`crates/findora-filesystem`, `crates/findora-storage`), native XDG Portal folder picker, iterative root-bounded traversal with configurable exclusions (`.git`, `node_modules`, `target`, `.env*`, private keys, etc.), SQLite metadata persistence with migrations, pause/resume/remove lifecycle, and real-time scan progress UI.
+- **Phase 2:** User-selected indexing roots (`crates/findora-filesystem`, `crates/findora-storage`), native XDG Portal folder picker, iterative root-bounded traversal with configurable exclusions, SQLite metadata persistence, pause/resume/remove lifecycle, and real-time scan progress UI.
+- **Phase 3:** Local content extraction (`crates/findora-extract`: plain text/source, DOCX, PDF with strict size/char bounds), SQLite FTS5 indexing (`entries_fts` with BM25 & snippets), metadata + full-text search & deterministic ranking (`crates/findora-search`), root-validated desktop file actions (`Open`, `Reveal`, `Folder`, `Copy`), and debounced launcher search UI.
 
 ## System Prerequisites (Debian / Kali Linux)
 

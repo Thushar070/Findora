@@ -1,8 +1,10 @@
-//! SQLite persistence, schema migrations, and root/entry storage for Findora.
+//! SQLite persistence, schema migrations, FTS5 index, and metadata/full-text queries for Findora.
 
-use findora_common::{EntryType, FindoraError, RootStatus, RootSummary};
-use rusqlite::{Connection, OptionalExtension, params};
-use std::path::Path;
+use findora_common::{EntryType, FindoraError, RootStatus, RootSummary, SearchFilters};
+use rusqlite::{Connection, OptionalExtension, params, types::Value};
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Metadata record for a discovered filesystem entry.
@@ -28,7 +30,58 @@ pub struct ScanHandle {
     pub scan_gen: i64,
 }
 
-/// SQLite storage wrapper for roots, discovered entries, and scan jobs.
+/// Candidate file awaiting content extraction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractionCandidate {
+    pub entry_id: i64,
+    pub root_id: i64,
+    pub path_bytes: Vec<u8>,
+    pub name: String,
+    pub extension: Option<String>,
+    pub size_bytes: i64,
+    pub modified_ts: Option<i64>,
+}
+
+/// Extraction outcome persisted to SQLite.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExtractionStatus {
+    Ok,
+    Unsupported,
+    SkippedOversized,
+    Error,
+}
+
+impl ExtractionStatus {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Unsupported => "unsupported",
+            Self::SkippedOversized => "skipped_oversized",
+            Self::Error => "error",
+        }
+    }
+}
+
+/// Raw hit returned from metadata search.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredSearchHit {
+    pub entry_id: i64,
+    pub root_id: i64,
+    pub root_name: String,
+    pub root_path: String,
+    pub name: String,
+    pub relative_path: String,
+    pub path_bytes: Vec<u8>,
+    pub extension: Option<String>,
+    pub entry_type: EntryType,
+    pub size_bytes: i64,
+    pub modified_ts: Option<i64>,
+    pub bm25_score: Option<f64>,
+    pub snippet: Option<String>,
+}
+
+/// SQLite storage wrapper for roots, entries, extracted content, and FTS5.
 pub struct Storage {
     conn: Connection,
 }
@@ -157,6 +210,50 @@ impl Storage {
             tx.execute(
                 "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
                 params![1i64, "initial_roots_entries_and_scan_jobs", now_unix_secs()],
+            )
+            .map_err(map_sqlite_err)?;
+            tx.commit().map_err(map_sqlite_err)?;
+        }
+
+        if current < 2 {
+            let tx = self.conn.transaction().map_err(map_sqlite_err)?;
+            tx.execute_batch(
+                "CREATE TABLE entry_contents (
+                    entry_id INTEGER PRIMARY KEY REFERENCES entries(id) ON DELETE CASCADE,
+                    root_id INTEGER NOT NULL REFERENCES roots(id) ON DELETE CASCADE,
+                    status TEXT NOT NULL,
+                    extracted_text TEXT,
+                    source_size INTEGER NOT NULL,
+                    source_modified_ts INTEGER,
+                    error_message TEXT,
+                    indexed_at INTEGER NOT NULL
+                );
+
+                CREATE INDEX idx_entry_contents_root ON entry_contents(root_id);
+                CREATE INDEX IF NOT EXISTS idx_entries_ext ON entries(extension);
+                CREATE INDEX IF NOT EXISTS idx_entries_mtime ON entries(modified_ts DESC);
+                CREATE INDEX IF NOT EXISTS idx_entries_size ON entries(size_bytes);
+                CREATE INDEX IF NOT EXISTS idx_entries_type ON entries(entry_type);
+
+                CREATE VIRTUAL TABLE entries_fts USING fts5(
+                    name,
+                    relative_path,
+                    content,
+                    tokenize='unicode61 remove_diacritics 2'
+                );
+
+                CREATE TRIGGER trg_entries_fts_delete AFTER DELETE ON entries BEGIN
+                    DELETE FROM entries_fts WHERE rowid = OLD.id;
+                END;
+
+                INSERT INTO entries_fts(rowid, name, relative_path, content)
+                SELECT id, name, relative_path, '' FROM entries;",
+            )
+            .map_err(map_sqlite_err)?;
+
+            tx.execute(
+                "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
+                params![2i64, "fts5_content_and_extraction_state", now_unix_secs()],
             )
             .map_err(map_sqlite_err)?;
             tx.commit().map_err(map_sqlite_err)?;
@@ -305,7 +402,7 @@ impl Storage {
             .ok_or_else(|| FindoraError::InvalidRoot(format!("root id {root_id} not found")))
     }
 
-    /// Removes a root and all its derived entries and scan jobs via `ON DELETE CASCADE`.
+    /// Removes a root and all its derived entries, contents, FTS5 rows, and scan jobs.
     /// Never modifies or deletes original filesystem files.
     pub fn remove_root(&mut self, root_id: i64) -> Result<(), FindoraError> {
         let tx = self.conn.transaction().map_err(map_sqlite_err)?;
@@ -374,7 +471,7 @@ impl Storage {
         Ok(ScanHandle { job_id, scan_gen })
     }
 
-    /// Atomically upserts a batch of discovered entries for `root_id`.
+    /// Atomically upserts a batch of discovered entries and keeps `entries_fts` synchronized.
     /// Returns `Ok(false)` if the root was removed concurrently.
     pub fn upsert_entries_batch(
         &mut self,
@@ -418,27 +515,47 @@ impl Storage {
                         created_ts = excluded.created_ts,
                         inode = excluded.inode,
                         device_id = excluded.device_id,
-                        scan_gen = excluded.scan_gen",
+                        scan_gen = excluded.scan_gen
+                    RETURNING id",
+                )
+                .map_err(map_sqlite_err)?;
+
+            let mut fts_del = tx
+                .prepare_cached("DELETE FROM entries_fts WHERE rowid = ?1")
+                .map_err(map_sqlite_err)?;
+            let mut fts_ins = tx
+                .prepare_cached(
+                    "INSERT INTO entries_fts(rowid, name, relative_path, content)
+                     VALUES (?1, ?2, ?3, COALESCE((SELECT extracted_text FROM entry_contents WHERE entry_id = ?1), ''))",
                 )
                 .map_err(map_sqlite_err)?;
 
             for entry in entries {
-                stmt.execute(params![
-                    root_id,
-                    entry.relative_path,
-                    entry.path_bytes,
-                    entry.parent_rel_path,
-                    entry.name,
-                    entry.extension,
-                    entry.entry_type.as_str(),
-                    entry.size_bytes,
-                    entry.modified_ts,
-                    entry.created_ts,
-                    entry.inode,
-                    entry.device_id,
-                    scan_gen,
-                ])
-                .map_err(map_sqlite_err)?;
+                let entry_id: i64 = stmt
+                    .query_row(
+                        params![
+                            root_id,
+                            entry.relative_path,
+                            entry.path_bytes,
+                            entry.parent_rel_path,
+                            entry.name,
+                            entry.extension,
+                            entry.entry_type.as_str(),
+                            entry.size_bytes,
+                            entry.modified_ts,
+                            entry.created_ts,
+                            entry.inode,
+                            entry.device_id,
+                            scan_gen,
+                        ],
+                        |r| r.get(0),
+                    )
+                    .map_err(map_sqlite_err)?;
+
+                fts_del.execute(params![entry_id]).map_err(map_sqlite_err)?;
+                fts_ins
+                    .execute(params![entry_id, entry.name, entry.relative_path])
+                    .map_err(map_sqlite_err)?;
             }
         }
 
@@ -524,6 +641,238 @@ impl Storage {
         Ok(())
     }
 
+    /// Returns file entries for `root_id` whose content has not yet been extracted or whose metadata changed.
+    pub fn entries_needing_extraction(
+        &self,
+        root_id: i64,
+        limit: usize,
+    ) -> Result<Vec<ExtractionCandidate>, FindoraError> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT e.id, e.root_id, e.path_bytes, e.name, e.extension, e.size_bytes, e.modified_ts
+                 FROM entries e
+                 LEFT JOIN entry_contents c ON c.entry_id = e.id
+                 WHERE e.root_id = ?1
+                   AND e.entry_type = 'file'
+                   AND (
+                       c.entry_id IS NULL
+                       OR c.source_size != e.size_bytes
+                       OR c.source_modified_ts IS NOT e.modified_ts
+                   )
+                 ORDER BY e.id ASC
+                 LIMIT ?2",
+            )
+            .map_err(map_sqlite_err)?;
+
+        let rows = stmt
+            .query_map(params![root_id, limit as i64], |r| {
+                Ok(ExtractionCandidate {
+                    entry_id: r.get(0)?,
+                    root_id: r.get(1)?,
+                    path_bytes: r.get(2)?,
+                    name: r.get(3)?,
+                    extension: r.get(4)?,
+                    size_bytes: r.get(5)?,
+                    modified_ts: r.get(6)?,
+                })
+            })
+            .map_err(map_sqlite_err)?;
+
+        rows.collect::<Result<Vec<_>, _>>().map_err(map_sqlite_err)
+    }
+
+    /// Stores extracted content (or extraction status) and updates the FTS5 index transactionally.
+    #[allow(clippy::too_many_arguments)]
+    pub fn store_extraction_result(
+        &mut self,
+        entry_id: i64,
+        root_id: i64,
+        status: ExtractionStatus,
+        extracted_text: Option<&str>,
+        source_size: i64,
+        source_modified_ts: Option<i64>,
+        error_message: Option<&str>,
+    ) -> Result<bool, FindoraError> {
+        let tx = self.conn.transaction().map_err(map_sqlite_err)?;
+        let meta: Option<(String, String)> = tx
+            .query_row(
+                "SELECT name, relative_path FROM entries WHERE id = ?1 AND root_id = ?2",
+                params![entry_id, root_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(map_sqlite_err)?;
+
+        let Some((name, relative_path)) = meta else {
+            return Ok(false);
+        };
+
+        tx.execute(
+            "INSERT INTO entry_contents (
+                entry_id, root_id, status, extracted_text, source_size, source_modified_ts, error_message, indexed_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            ON CONFLICT(entry_id) DO UPDATE SET
+                status = excluded.status,
+                extracted_text = excluded.extracted_text,
+                source_size = excluded.source_size,
+                source_modified_ts = excluded.source_modified_ts,
+                error_message = excluded.error_message,
+                indexed_at = excluded.indexed_at",
+            params![
+                entry_id,
+                root_id,
+                status.as_str(),
+                extracted_text,
+                source_size,
+                source_modified_ts,
+                error_message,
+                now_unix_secs(),
+            ],
+        )
+        .map_err(map_sqlite_err)?;
+
+        tx.execute(
+            "DELETE FROM entries_fts WHERE rowid = ?1",
+            params![entry_id],
+        )
+        .map_err(map_sqlite_err)?;
+        tx.execute(
+            "INSERT INTO entries_fts(rowid, name, relative_path, content) VALUES (?1, ?2, ?3, ?4)",
+            params![entry_id, name, relative_path, extracted_text.unwrap_or("")],
+        )
+        .map_err(map_sqlite_err)?;
+
+        tx.commit().map_err(map_sqlite_err)?;
+        Ok(true)
+    }
+
+    /// Searches entries by metadata filters and optional name/path terms.
+    pub fn search_metadata(
+        &self,
+        terms: &[String],
+        filters: &SearchFilters,
+        limit: usize,
+    ) -> Result<Vec<StoredSearchHit>, FindoraError> {
+        let mut sql = String::from(
+            "SELECT e.id, e.root_id, r.display_name, r.path, e.name, e.relative_path, e.path_bytes,
+                    e.extension, e.entry_type, e.size_bytes, e.modified_ts
+             FROM entries e
+             JOIN roots r ON r.id = e.root_id
+             WHERE 1=1",
+        );
+        let mut bind_vals: Vec<Value> = Vec::new();
+        append_filter_clauses(&mut sql, &mut bind_vals, filters);
+
+        for term in terms {
+            let pattern = format!("%{}%", escape_like(term));
+            sql.push_str(" AND (e.name LIKE ? ESCAPE '\\' OR e.relative_path LIKE ? ESCAPE '\\')");
+            bind_vals.push(Value::Text(pattern.clone()));
+            bind_vals.push(Value::Text(pattern));
+        }
+
+        sql.push_str(" ORDER BY e.modified_ts DESC NULLS LAST, e.name ASC LIMIT ?");
+        bind_vals.push(Value::Integer(limit as i64));
+
+        let mut stmt = self.conn.prepare(&sql).map_err(map_sqlite_err)?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(bind_vals), |row| {
+                let et_str: String = row.get(8)?;
+                Ok(StoredSearchHit {
+                    entry_id: row.get(0)?,
+                    root_id: row.get(1)?,
+                    root_name: row.get(2)?,
+                    root_path: row.get(3)?,
+                    name: row.get(4)?,
+                    relative_path: row.get(5)?,
+                    path_bytes: row.get(6)?,
+                    extension: row.get(7)?,
+                    entry_type: EntryType::from_db(&et_str),
+                    size_bytes: row.get(9)?,
+                    modified_ts: row.get(10)?,
+                    bm25_score: None,
+                    snippet: None,
+                })
+            })
+            .map_err(map_sqlite_err)?;
+
+        rows.collect::<Result<Vec<_>, _>>().map_err(map_sqlite_err)
+    }
+
+    /// Searches FTS5 index using a sanitized FTS5 `MATCH` expression and metadata filters.
+    pub fn search_fts(
+        &self,
+        fts_expr: &str,
+        filters: &SearchFilters,
+        limit: usize,
+    ) -> Result<Vec<StoredSearchHit>, FindoraError> {
+        let mut sql = String::from(
+            "SELECT e.id, e.root_id, r.display_name, r.path, e.name, e.relative_path, e.path_bytes,
+                    e.extension, e.entry_type, e.size_bytes, e.modified_ts,
+                    bm25(entries_fts, 4.0, 2.0, 1.0) AS rank_score,
+                    snippet(entries_fts, 2, '[', ']', '…', 18) AS snip
+             FROM entries_fts
+             JOIN entries e ON e.id = entries_fts.rowid
+             JOIN roots r ON r.id = e.root_id
+             WHERE entries_fts MATCH ?",
+        );
+        let mut bind_vals: Vec<Value> = vec![Value::Text(fts_expr.to_string())];
+        append_filter_clauses(&mut sql, &mut bind_vals, filters);
+
+        sql.push_str(" ORDER BY rank_score ASC LIMIT ?");
+        bind_vals.push(Value::Integer(limit as i64));
+
+        let mut stmt = self.conn.prepare(&sql).map_err(map_sqlite_err)?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(bind_vals), |row| {
+                let et_str: String = row.get(8)?;
+                let snip: Option<String> = row.get(12)?;
+                Ok(StoredSearchHit {
+                    entry_id: row.get(0)?,
+                    root_id: row.get(1)?,
+                    root_name: row.get(2)?,
+                    root_path: row.get(3)?,
+                    name: row.get(4)?,
+                    relative_path: row.get(5)?,
+                    path_bytes: row.get(6)?,
+                    extension: row.get(7)?,
+                    entry_type: EntryType::from_db(&et_str),
+                    size_bytes: row.get(9)?,
+                    modified_ts: row.get(10)?,
+                    bm25_score: row.get(11)?,
+                    snippet: snip.filter(|s| !s.trim().is_empty()),
+                })
+            })
+            .map_err(map_sqlite_err)?;
+
+        rows.collect::<Result<Vec<_>, _>>().map_err(map_sqlite_err)
+    }
+
+    /// Verifies that `candidate` is inside a configured root and returns its canonicalized `PathBuf`.
+    pub fn validate_path_in_roots(&self, candidate: &Path) -> Result<PathBuf, FindoraError> {
+        let canonical = std::fs::canonicalize(candidate).map_err(|e| {
+            FindoraError::InvalidRoot(format!("cannot resolve {}: {e}", candidate.display()))
+        })?;
+        let roots = self.list_roots()?;
+        for root in roots {
+            let root_canon = std::fs::canonicalize(Path::new(&root.path))
+                .unwrap_or_else(|_| PathBuf::from(&root.path));
+            if canonical.starts_with(&root_canon) {
+                return Ok(canonical);
+            }
+        }
+        Err(FindoraError::InvalidRoot(format!(
+            "path is outside all configured roots: {}",
+            canonical.display()
+        )))
+    }
+
+    /// Reconstructs a `PathBuf` from stored `path_bytes`.
+    #[must_use]
+    pub fn path_from_bytes(bytes: &[u8]) -> PathBuf {
+        PathBuf::from(OsStr::from_bytes(bytes))
+    }
+
     /// Counts entries stored for `root_id`.
     pub fn count_entries_for_root(&self, root_id: i64) -> Result<i64, FindoraError> {
         self.conn
@@ -533,6 +882,50 @@ impl Storage {
                 |r| r.get(0),
             )
             .map_err(map_sqlite_err)
+    }
+}
+
+fn escape_like(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn append_filter_clauses(sql: &mut String, bind_vals: &mut Vec<Value>, filters: &SearchFilters) {
+    if let Some(root_id) = filters.root_id {
+        sql.push_str(" AND e.root_id = ?");
+        bind_vals.push(Value::Integer(root_id));
+    }
+    if let Some(ref ext) = filters.extension {
+        let clean = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+        if !clean.is_empty() {
+            sql.push_str(" AND LOWER(e.extension) = ?");
+            bind_vals.push(Value::Text(clean));
+        }
+    }
+    if let Some(et) = filters.entry_type {
+        sql.push_str(" AND e.entry_type = ?");
+        bind_vals.push(Value::Text(et.as_str().to_string()));
+    }
+    if let Some(min_sz) = filters.min_size_bytes {
+        sql.push_str(" AND e.size_bytes >= ?");
+        bind_vals.push(Value::Integer(min_sz));
+    }
+    if let Some(max_sz) = filters.max_size_bytes {
+        sql.push_str(" AND e.size_bytes <= ?");
+        bind_vals.push(Value::Integer(max_sz));
+    }
+    if let Some(after_ts) = filters.modified_after_ts {
+        sql.push_str(" AND e.modified_ts >= ?");
+        bind_vals.push(Value::Integer(after_ts));
     }
 }
 
@@ -546,7 +939,9 @@ mod tests {
             path_bytes: rel.as_bytes().to_vec(),
             parent_rel_path: String::new(),
             name: name.to_string(),
-            extension: Some("rs".to_string()),
+            extension: Path::new(name)
+                .extension()
+                .map(|e| e.to_string_lossy().into_owned()),
             entry_type,
             size_bytes: 128,
             modified_ts: Some(1_700_000_000),
@@ -558,13 +953,13 @@ mod tests {
 
     #[test]
     fn migrations_and_root_lifecycle_persist_across_reopen() {
-        let dir = std::env::temp_dir().join("findora_storage_test_reopen");
+        let dir = std::env::temp_dir().join("findora_storage_test_reopen_v2");
         let _ = std::fs::remove_dir_all(&dir);
         let db_path = dir.join("test.db");
 
         let root_id = {
             let mut db = Storage::open(&db_path).expect("open db");
-            assert_eq!(db.schema_version().expect("version"), 1);
+            assert_eq!(db.schema_version().expect("version"), 2);
 
             let root = db
                 .add_root("/tmp/project_a", b"/tmp/project_a", "project_a")
@@ -600,7 +995,7 @@ mod tests {
     }
 
     #[test]
-    fn removing_one_root_preserves_other_roots_and_cascades_entries() {
+    fn fts5_lifecycle_snippet_and_root_removal_isolation() {
         let mut db = Storage::open_in_memory().expect("open in-memory");
         let r1 = db.add_root("/tmp/r1", b"/tmp/r1", "r1").expect("r1");
         let r2 = db.add_root("/tmp/r2", b"/tmp/r2", "r2").expect("r2");
@@ -609,11 +1004,33 @@ mod tests {
         db.upsert_entries_batch(
             r1.id,
             h1.scan_gen,
-            &[sample_entry("a.txt", "a.txt", EntryType::File)],
+            &[sample_entry("notes.md", "notes.md", EntryType::File)],
         )
         .expect("u1");
         db.finish_scan(r1.id, h1, RootStatus::Completed, 1, 0, 0, None)
             .expect("f1");
+
+        let c1 = db
+            .entries_needing_extraction(r1.id, 10)
+            .expect("candidates");
+        assert_eq!(c1.len(), 1);
+        db.store_extraction_result(
+            c1[0].entry_id,
+            r1.id,
+            ExtractionStatus::Ok,
+            Some("Supabase authentication row level security policies"),
+            128,
+            Some(1_700_000_000),
+            None,
+        )
+        .expect("store content");
+
+        // Re-querying needing extraction should now be empty (up to date)
+        assert!(
+            db.entries_needing_extraction(r1.id, 10)
+                .expect("none left")
+                .is_empty()
+        );
 
         let h2 = db.begin_scan(r2.id).expect("h2");
         db.upsert_entries_batch(
@@ -624,11 +1041,36 @@ mod tests {
         .expect("u2");
         db.finish_scan(r2.id, h2, RootStatus::Completed, 1, 0, 0, None)
             .expect("f2");
+        let c2 = db.entries_needing_extraction(r2.id, 10).expect("c2");
+        db.store_extraction_result(
+            c2[0].entry_id,
+            r2.id,
+            ExtractionStatus::Ok,
+            Some("Supabase database notes in root 2"),
+            128,
+            Some(1_700_000_000),
+            None,
+        )
+        .expect("store r2");
 
+        let hits = db
+            .search_fts(
+                "\"supabase\" AND \"authentication\"",
+                &SearchFilters::default(),
+                10,
+            )
+            .expect("fts search");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].name, "notes.md");
+        assert!(hits[0].snippet.is_some());
+
+        // Removing r1 must also delete its FTS5 row while keeping r2 intact
         db.remove_root(r1.id).expect("remove r1");
-        assert_eq!(db.count_entries_for_root(r1.id).expect("c1"), 0);
-        assert_eq!(db.count_entries_for_root(r2.id).expect("c2"), 1);
-        assert_eq!(db.list_roots().expect("roots").len(), 1);
+        let hits_after = db
+            .search_fts("\"supabase\"", &SearchFilters::default(), 10)
+            .expect("fts after remove");
+        assert_eq!(hits_after.len(), 1);
+        assert_eq!(hits_after[0].root_id, r2.id);
     }
 
     #[test]

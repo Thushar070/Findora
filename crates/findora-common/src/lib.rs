@@ -219,6 +219,83 @@ impl EntryType {
             Self::Symlink => "symlink",
         }
     }
+
+    #[must_use]
+    pub fn from_db(s: &str) -> Self {
+        match s {
+            "dir" => Self::Directory,
+            "symlink" => Self::Symlink,
+            _ => Self::File,
+        }
+    }
+}
+
+/// Resource bounds for local content extraction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtractionConfig {
+    pub max_file_bytes: u64,
+    pub max_extracted_chars: usize,
+    pub max_pdf_pages: usize,
+}
+
+impl Default for ExtractionConfig {
+    fn default() -> Self {
+        Self {
+            max_file_bytes: 10 * 1024 * 1024,
+            max_extracted_chars: 200_000,
+            max_pdf_pages: 200,
+        }
+    }
+}
+
+/// Structured metadata filters for search queries.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchFilters {
+    pub root_id: Option<i64>,
+    pub extension: Option<String>,
+    pub entry_type: Option<EntryType>,
+    pub min_size_bytes: Option<i64>,
+    pub max_size_bytes: Option<i64>,
+    pub modified_after_ts: Option<i64>,
+}
+
+/// Primary signal that matched a search result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MatchCategory {
+    ExactFilename,
+    FilenamePrefix,
+    FilenameSubstring,
+    RelativePath,
+    FullText,
+    MetadataFilter,
+}
+
+/// Single search result returned to the launcher UI.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SearchResult {
+    pub entry_id: i64,
+    pub root_id: i64,
+    pub root_name: String,
+    pub name: String,
+    pub relative_path: String,
+    pub absolute_path: String,
+    pub extension: Option<String>,
+    pub entry_type: EntryType,
+    pub size_bytes: i64,
+    pub modified_ts: Option<i64>,
+    pub match_category: MatchCategory,
+    pub snippet: Option<String>,
+    pub match_reason: String,
+    pub score: f64,
+}
+
+/// Search response returned by the backend.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SearchResponse {
+    pub results: Vec<SearchResult>,
+    pub total_hits: usize,
+    pub query_time_ms: f64,
 }
 
 /// Validates a portal shortcut trigger string (non-empty, ASCII printable, no control chars).

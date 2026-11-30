@@ -45,6 +45,48 @@ export interface ScanProgressEvent {
   message: string | null;
 }
 
+export type EntryType = "file" | "directory" | "symlink";
+
+export interface SearchFilters {
+  root_id: number | null;
+  extension: string | null;
+  entry_type: EntryType | null;
+  min_size_bytes: number | null;
+  max_size_bytes: number | null;
+  modified_after_ts: number | null;
+}
+
+export type MatchCategory =
+  | "exact_filename"
+  | "filename_prefix"
+  | "filename_substring"
+  | "relative_path"
+  | "full_text"
+  | "metadata_filter";
+
+export interface SearchResult {
+  entry_id: number;
+  root_id: number;
+  root_name: string;
+  name: string;
+  relative_path: string;
+  absolute_path: string;
+  extension: string | null;
+  entry_type: EntryType;
+  size_bytes: number;
+  modified_ts: number | null;
+  match_category: MatchCategory;
+  snippet: string | null;
+  match_reason: string;
+  score: number;
+}
+
+export interface SearchResponse {
+  results: SearchResult[];
+  total_hits: number;
+  query_time_ms: number;
+}
+
 export interface LauncherStatePayload {
   settings: LauncherSettings;
   shortcut_status: ShortcutStatus;

@@ -1,4 +1,5 @@
-use findora_common::{ExclusionConfig, RootStatus, ScanProgressEvent};
+use findora_common::{ExclusionConfig, ExtractionConfig, RootStatus, ScanProgressEvent};
+use findora_extract::extract_file_text;
 use findora_filesystem::{ExclusionMatcher, discover_root};
 use findora_storage::Storage;
 use std::collections::HashMap;
@@ -221,6 +222,10 @@ fn run_blocking_scan(
         .map_err(|e| e.to_string())?;
     }
 
+    if final_status == RootStatus::Completed {
+        extract_pending_contents(storage, root_id, stop_flag);
+    }
+
     emit_progress(
         app,
         ScanProgressEvent {
@@ -234,4 +239,54 @@ fn run_blocking_scan(
     );
 
     Ok(())
+}
+
+fn extract_pending_contents(storage: &Arc<Mutex<Storage>>, root_id: i64, stop_flag: &AtomicBool) {
+    let config = ExtractionConfig::default();
+
+    loop {
+        if stop_flag.load(Ordering::Relaxed) {
+            break;
+        }
+
+        let candidates = {
+            let Ok(db) = storage.lock() else {
+                break;
+            };
+            match db.entries_needing_extraction(root_id, 64) {
+                Ok(c) => c,
+                Err(err) => {
+                    eprintln!("[findora] failed querying extraction candidates: {err}");
+                    break;
+                }
+            }
+        };
+
+        if candidates.is_empty() {
+            break;
+        }
+
+        for cand in candidates {
+            if stop_flag.load(Ordering::Relaxed) {
+                break;
+            }
+            let path = Storage::path_from_bytes(&cand.path_bytes);
+            let outcome = extract_file_text(&path, cand.extension.as_deref(), &config);
+
+            let Ok(mut db) = storage.lock() else {
+                return;
+            };
+            if let Err(err) = db.store_extraction_result(
+                cand.entry_id,
+                cand.root_id,
+                outcome.status,
+                outcome.text.as_deref(),
+                cand.size_bytes,
+                cand.modified_ts,
+                outcome.error.as_deref(),
+            ) {
+                eprintln!("[findora] failed storing extraction result: {err}");
+            }
+        }
+    }
 }
