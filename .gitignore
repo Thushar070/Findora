@@ -1,0 +1,36 @@
+# Build artifacts
+/target/
+**/target/
+/src-tauri/gen/
+*.rs.bk
+
+# Frontend
+/frontend/node_modules/
+/frontend/dist/
+/frontend/.vite/
+
+# Local models & experiment data (never commit models or local DBs)
+/models/
+*.onnx
+*.onnx.data
+*.safetensors
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+
+# Environment & secrets
+.env
+.env.*
+
+# Editor / OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Documentation: never commit or push any Markdown file except root README.md
+*.md
+!/README.md

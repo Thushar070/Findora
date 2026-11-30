@@ -1,0 +1,9 @@
+[package]
+name = "exp_d_inotify"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+
+[dependencies]
+notify = "8.0"

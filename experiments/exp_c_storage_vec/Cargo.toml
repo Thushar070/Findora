@@ -1,0 +1,11 @@
+[package]
+name = "exp_c_storage_vec"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+
+[dependencies]
+rusqlite = { version = "0.35", features = ["bundled"] }
+sqlite-vec = "0.1"
+zerocopy = "0.8"
