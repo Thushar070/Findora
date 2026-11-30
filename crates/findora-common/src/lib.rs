@@ -29,6 +29,10 @@ pub enum FindoraError {
     /// Storage or database operation failed.
     #[error("storage error: {0}")]
     Storage(String),
+
+    /// Filesystem discovery or traversal error.
+    #[error("filesystem error: {0}")]
+    Filesystem(String),
 }
 
 /// Metadata describing an embedding model configuration.
@@ -56,12 +60,72 @@ pub enum ShortcutStatus {
     Unavailable { reason: String },
 }
 
+/// Configurable directory and file exclusion rules.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExclusionConfig {
+    pub excluded_dirs: Vec<String>,
+    pub excluded_files: Vec<String>,
+    pub excluded_extensions: Vec<String>,
+    pub excluded_prefixes: Vec<String>,
+}
+
+impl Default for ExclusionConfig {
+    fn default() -> Self {
+        Self {
+            excluded_dirs: vec![
+                ".git",
+                "node_modules",
+                "target",
+                "dist",
+                "build",
+                ".venv",
+                "venv",
+                "__pycache__",
+                ".cache",
+                "tmp",
+                ".tmp",
+                ".pytest_cache",
+                ".mypy_cache",
+                ".next",
+                ".nuxt",
+            ]
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
+            excluded_files: vec![
+                ".env",
+                ".DS_Store",
+                "Thumbs.db",
+                "id_rsa",
+                "id_ed25519",
+                "id_ecdsa",
+                "id_dsa",
+                ".npmrc",
+                ".pypirc",
+                ".netrc",
+                "credentials.json",
+                "secrets.json",
+            ]
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
+            excluded_extensions: vec!["pem", "key", "p12", "pfx", "kdbx", "tmp", "swp"]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+            excluded_prefixes: vec![".env."].into_iter().map(str::to_string).collect(),
+        }
+    }
+}
+
 /// Persisted launcher settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct LauncherSettings {
     pub shortcut: String,
     pub start_hidden: bool,
     pub hide_on_blur: bool,
+    pub exclusions: ExclusionConfig,
 }
 
 impl Default for LauncherSettings {
@@ -70,6 +134,89 @@ impl Default for LauncherSettings {
             shortcut: DEFAULT_SHORTCUT_TRIGGER.to_string(),
             start_hidden: false,
             hide_on_blur: false,
+            exclusions: ExclusionConfig::default(),
+        }
+    }
+}
+
+/// Lifecycle status of an indexed root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RootStatus {
+    Idle,
+    Scanning,
+    Paused,
+    Completed,
+    Failed,
+}
+
+impl RootStatus {
+    /// Returns the database string representation.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Scanning => "scanning",
+            Self::Paused => "paused",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+        }
+    }
+
+    /// Parses a status from its database string representation.
+    #[must_use]
+    pub fn from_db(s: &str) -> Self {
+        match s {
+            "scanning" => Self::Scanning,
+            "paused" => Self::Paused,
+            "completed" => Self::Completed,
+            "failed" => Self::Failed,
+            _ => Self::Idle,
+        }
+    }
+}
+
+/// Summary of an indexed root exposed to the UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RootSummary {
+    pub id: i64,
+    pub path: String,
+    pub display_name: String,
+    pub status: RootStatus,
+    pub paused: bool,
+    pub last_scan_at: Option<i64>,
+    pub file_count: i64,
+    pub dir_count: i64,
+    pub last_error: Option<String>,
+}
+
+/// Real-time scan progress event emitted to the frontend.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanProgressEvent {
+    pub root_id: i64,
+    pub status: RootStatus,
+    pub files_discovered: i64,
+    pub dirs_discovered: i64,
+    pub errors_count: i64,
+    pub message: Option<String>,
+}
+
+/// Discovered filesystem entry kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EntryType {
+    File,
+    Directory,
+    Symlink,
+}
+
+impl EntryType {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::File => "file",
+            Self::Directory => "dir",
+            Self::Symlink => "symlink",
         }
     }
 }
@@ -117,6 +264,26 @@ pub fn default_settings_path() -> PathBuf {
             .join("settings.json");
     }
     PathBuf::from("findora-settings.json")
+}
+
+/// Resolves the default local SQLite database path under XDG data directory.
+#[must_use]
+pub fn default_database_path() -> PathBuf {
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME")
+        && !xdg.is_empty()
+    {
+        return PathBuf::from(xdg).join("findora").join("findora.db");
+    }
+    if let Some(home) = std::env::var_os("HOME")
+        && !home.is_empty()
+    {
+        return PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("findora")
+            .join("findora.db");
+    }
+    PathBuf::from("findora.db")
 }
 
 /// Loads launcher settings from `path`, returning defaults if the file does not exist.
@@ -197,6 +364,7 @@ mod tests {
             shortcut: "ALT+space".to_string(),
             start_hidden: true,
             hide_on_blur: true,
+            exclusions: ExclusionConfig::default(),
         };
         save_settings(&path, &custom).expect("save settings should succeed");
         let loaded = load_settings(&path).expect("load settings should succeed");

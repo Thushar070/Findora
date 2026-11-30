@@ -4,11 +4,12 @@
 
 Findora is a fully offline, local-first semantic filesystem search and navigation application for Linux (primary target: Kali Linux Rolling, KDE Plasma 6, Wayland, x86_64).
 
-## Current Status: Phase 1 (Global Launcher)
+## Current Status: Phase 2 (Filesystem Discovery & User-Selected Roots)
 
 Implemented:
-- **Phase 0:** Cargo workspace (`crates/findora-common`, `src-tauri`), React + TypeScript + Vite frontend, CI workflow, and offline/storage/watcher/Wayland feasibility prototypes under `experiments/`.
-- **Phase 1:** Global launcher shell with single-instance Unix socket (`--activate` support), XDG Desktop Portal `GlobalShortcuts` integration (`Ctrl+Shift+Space` default), local settings persistence (`settings.json`), `Escape` dismissal, keyboard navigation, and manual KDE System Settings fallback guidance.
+- **Phase 0:** Cargo workspace, React + TypeScript + Vite frontend, CI workflow, and offline/storage/watcher/Wayland feasibility prototypes.
+- **Phase 1:** Global launcher shell with single-instance Unix socket (`--activate` support), XDG Desktop Portal `GlobalShortcuts` integration (`Ctrl+Shift+Space` default), local settings persistence, `Escape` dismissal, and keyboard navigation.
+- **Phase 2:** User-selected indexing roots (`crates/findora-filesystem`, `crates/findora-storage`), native XDG Portal folder picker, iterative root-bounded traversal with configurable exclusions (`.git`, `node_modules`, `target`, `.env*`, private keys, etc.), SQLite metadata persistence with migrations, pause/resume/remove lifecycle, and real-time scan progress UI.
 
 ## System Prerequisites (Debian / Kali Linux)
 

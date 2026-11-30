@@ -11,6 +11,8 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 ashpd = { version = "0.11", features = ["tokio"] }
 findora-common = { path = "../crates/findora-common" }
+findora-filesystem = { path = "../crates/findora-filesystem" }
+findora-storage = { path = "../crates/findora-storage" }
 futures-util = "0.3"
 serde.workspace = true
 serde_json.workspace = true

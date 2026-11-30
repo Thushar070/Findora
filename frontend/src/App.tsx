@@ -4,6 +4,8 @@ import { listen } from "@tauri-apps/api/event";
 import type {
   LauncherSettings,
   LauncherStatePayload,
+  RootSummary,
+  ScanProgressEvent,
   ShortcutStatus,
 } from "./types";
 
@@ -11,7 +13,27 @@ const DEFAULT_SETTINGS: LauncherSettings = {
   shortcut: "CTRL+SHIFT+space",
   start_hidden: false,
   hide_on_blur: false,
+  exclusions: {
+    excluded_dirs: [
+      ".git",
+      "node_modules",
+      "target",
+      "dist",
+      "build",
+      ".venv",
+      "venv",
+      "__pycache__",
+      ".cache",
+      "tmp",
+      ".tmp",
+    ],
+    excluded_files: [".env", "id_rsa", "id_ed25519", "credentials.json"],
+    excluded_extensions: ["pem", "key", "p12", "pfx"],
+    excluded_prefixes: [".env."],
+  },
 };
+
+type ViewMode = "launcher" | "folders" | "settings";
 
 interface QuickAction {
   id: string;
@@ -20,14 +42,24 @@ interface QuickAction {
   run: () => void;
 }
 
+function formatTimestamp(ts: number | null): string {
+  if (!ts) {
+    return "Never scanned";
+  }
+  return new Date(ts * 1000).toLocaleString();
+}
+
 export function App() {
   const inputRef = useRef<HTMLInputElement>(null);
   const [query, setQuery] = useState("");
-  const [view, setView] = useState<"launcher" | "settings">("launcher");
+  const [view, setView] = useState<ViewMode>("launcher");
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [settings, setSettings] = useState<LauncherSettings>(DEFAULT_SETTINGS);
   const [draftSettings, setDraftSettings] =
     useState<LauncherSettings>(DEFAULT_SETTINGS);
+  const [roots, setRoots] = useState<RootSummary[]>([]);
+  const [manualPath, setManualPath] = useState("");
+  const [rootError, setRootError] = useState<string | null>(null);
   const [shortcutStatus, setShortcutStatus] = useState<ShortcutStatus>({
     kind: "registering",
   });
@@ -40,9 +72,13 @@ export function App() {
   }, []);
 
   const hideLauncher = useCallback(() => {
-    void invoke("hide_launcher").catch(() => {
-      // Safe no-op when previewed outside Tauri runtime.
-    });
+    void invoke("hide_launcher").catch(() => {});
+  }, []);
+
+  const refreshRoots = useCallback(() => {
+    void invoke<RootSummary[]>("list_roots")
+      .then((list) => setRoots(list))
+      .catch(() => {});
   }, []);
 
   const retryShortcut = useCallback(() => {
@@ -52,11 +88,49 @@ export function App() {
     });
   }, []);
 
+  const addRootByPath = useCallback(
+    (path: string) => {
+      const trimmed = path.trim();
+      if (!trimmed) {
+        return;
+      }
+      setRootError(null);
+      void invoke<RootSummary>("add_root", { path: trimmed })
+        .then((added) => {
+          setManualPath("");
+          setRoots((prev) => [...prev, added]);
+        })
+        .catch((err: unknown) => {
+          setRootError(String(err));
+        });
+    },
+    []
+  );
+
+  const pickAndAddFolder = useCallback(() => {
+    setRootError(null);
+    void invoke<string | null>("pick_folder")
+      .then((selected) => {
+        if (selected) {
+          addRootByPath(selected);
+        }
+      })
+      .catch((err: unknown) => {
+        setRootError(String(err));
+      });
+  }, [addRootByPath]);
+
   const quickActions: QuickAction[] = useMemo(
     () => [
       {
+        id: "folders",
+        label: `Manage Indexed Folders (${roots.length})`,
+        hint: "Add / Scan / Pause",
+        run: () => setView("folders"),
+      },
+      {
         id: "settings",
-        label: "Launcher Settings & Shortcut Setup",
+        label: "Launcher Settings & Exclusions",
         hint: "Ctrl+,",
         run: () => {
           setDraftSettings(settings);
@@ -76,7 +150,7 @@ export function App() {
         run: hideLauncher,
       },
     ],
-    [hideLauncher, retryShortcut, settings]
+    [hideLauncher, retryShortcut, roots.length, settings]
   );
 
   useEffect(() => {
@@ -87,49 +161,66 @@ export function App() {
         setSettings(payload.settings);
         setDraftSettings(payload.settings);
         setShortcutStatus(payload.shortcut_status);
+        setRoots(payload.roots);
       })
-      .catch(() => {
-        // Browser preview fallback.
-      });
+      .catch(() => {});
 
-    const onWindowFocus = () => {
-      focusSearch();
-    };
+    const onWindowFocus = () => focusSearch();
     window.addEventListener("focus", onWindowFocus);
 
     let unlistenActivated: (() => void) | undefined;
     let unlistenStatus: (() => void) | undefined;
+    let unlistenProgress: (() => void) | undefined;
 
     void listen<string>("shortcut-activated", () => {
       setView("launcher");
       focusSearch();
-    })
-      .then((fn) => {
-        unlistenActivated = fn;
-      })
-      .catch(() => {});
+    }).then((fn) => {
+      unlistenActivated = fn;
+    }).catch(() => {});
 
     void listen<ShortcutStatus>("shortcut-status", (event) => {
       setShortcutStatus(event.payload);
-    })
-      .then((fn) => {
-        unlistenStatus = fn;
-      })
-      .catch(() => {});
+    }).then((fn) => {
+      unlistenStatus = fn;
+    }).catch(() => {});
+
+    void listen<ScanProgressEvent>("scan-progress", (event) => {
+      const p = event.payload;
+      setRoots((prev) =>
+        prev.map((r) =>
+          r.id === p.root_id
+            ? {
+                ...r,
+                status: p.status,
+                file_count: p.files_discovered,
+                dir_count: p.dirs_discovered,
+                last_error: p.message,
+              }
+            : r
+        )
+      );
+      if (p.status === "completed" || p.status === "failed" || p.status === "paused") {
+        refreshRoots();
+      }
+    }).then((fn) => {
+      unlistenProgress = fn;
+    }).catch(() => {});
 
     return () => {
       window.removeEventListener("focus", onWindowFocus);
       unlistenActivated?.();
       unlistenStatus?.();
+      unlistenProgress?.();
     };
-  }, [focusSearch]);
+  }, [focusSearch, refreshRoots]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.ctrlKey && event.key === ",") {
         event.preventDefault();
         setView((prev) => {
-          if (prev === "launcher") {
+          if (prev !== "settings") {
             setDraftSettings(settings);
             return "settings";
           }
@@ -141,7 +232,7 @@ export function App() {
 
       if (event.key === "Escape") {
         event.preventDefault();
-        if (view === "settings") {
+        if (view !== "launcher") {
           setView("launcher");
           focusSearch();
         } else {
@@ -188,6 +279,8 @@ export function App() {
       });
   };
 
+  const totalFiles = roots.reduce((acc, r) => acc + r.file_count, 0);
+
   return (
     <div className="launcher-shell">
       <header className="search-bar">
@@ -208,39 +301,53 @@ export function App() {
         />
         <button
           type="button"
-          className="icon-btn"
+          className={`icon-btn${view === "folders" ? " active" : ""}`}
+          onClick={() => setView(view === "folders" ? "launcher" : "folders")}
+        >
+          Folders ({roots.length})
+        </button>
+        <button
+          type="button"
+          className={`icon-btn${view === "settings" ? " active" : ""}`}
           onClick={() => {
-            if (view === "launcher") {
-              setDraftSettings(settings);
-              setView("settings");
-            } else {
+            if (view === "settings") {
               setView("launcher");
               focusSearch();
+            } else {
+              setDraftSettings(settings);
+              setView("settings");
             }
           }}
         >
-          {view === "launcher" ? "Settings" : "Back"}
+          Settings
         </button>
       </header>
 
       <main className="launcher-body">
         {view === "launcher" ? (
           <>
+            {roots.length === 0 ? (
+              <div className="notice-box">
+                <strong>No folders selected yet:</strong> Findora only indexes
+                directories you explicitly choose. Open{" "}
+                <strong>Manage Indexed Folders</strong> to add your first
+                folder.
+              </div>
+            ) : null}
+
             {query.trim().length > 0 ? (
               <div className="notice-box">
-                <strong>Offline Search Ready in Phases 2–4:</strong> Findora
-                Phase 1 provides the global launcher shell. Directory indexing,
-                full-text search, and local semantic retrieval are not enabled
-                yet.
+                <strong>{totalFiles} files discovered</strong> across{" "}
+                {roots.length} root(s). Full-text and semantic retrieval will be
+                enabled in Phases 3–4.
               </div>
             ) : null}
 
             {shortcutStatus.kind === "unavailable" ? (
               <div className="notice-box">
                 <strong>Wayland Global Shortcut Unavailable:</strong>{" "}
-                {shortcutStatus.reason}. You can configure a manual KDE System
-                Settings shortcut running <code>findora-desktop --activate</code>
-                .
+                {shortcutStatus.reason}. Configure a manual KDE shortcut running{" "}
+                <code>findora-desktop --activate</code>.
               </div>
             ) : null}
 
@@ -257,6 +364,137 @@ export function App() {
               ))}
             </ul>
           </>
+        ) : view === "folders" ? (
+          <>
+            <div className="roots-toolbar">
+              <button
+                type="button"
+                className="primary-btn"
+                onClick={pickAndAddFolder}
+              >
+                Add Folder…
+              </button>
+              <input
+                type="text"
+                value={manualPath}
+                onChange={(e) => setManualPath(e.target.value)}
+                placeholder="/path/to/folder"
+                aria-label="Folder path"
+              />
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => addRootByPath(manualPath)}
+              >
+                Add Path
+              </button>
+            </div>
+
+            {rootError ? (
+              <div className="notice-box error">{rootError}</div>
+            ) : null}
+
+            {roots.length === 0 ? (
+              <div className="notice-box">
+                No indexing roots configured. Click <strong>Add Folder…</strong>{" "}
+                to choose a directory.
+              </div>
+            ) : (
+              <ul className="root-list">
+                {roots.map((root) => (
+                  <li key={root.id} className="root-card">
+                    <div className="root-header">
+                      <span className="root-title">{root.display_name}</span>
+                      <span className={`badge ${root.status}`}>
+                        {root.status}
+                      </span>
+                    </div>
+                    <div className="root-path">{root.path}</div>
+                    {root.last_error ? (
+                      <div className="notice-box error">{root.last_error}</div>
+                    ) : null}
+                    <div className="root-meta">
+                      <span>
+                        {root.file_count} files • {root.dir_count} dirs •{" "}
+                        {formatTimestamp(root.last_scan_at)}
+                      </span>
+                      <div className="root-actions">
+                        {root.paused ? (
+                          <button
+                            type="button"
+                            className="icon-btn"
+                            onClick={() => {
+                              setRootError(null);
+                              void invoke<RootSummary>("resume_root", {
+                                rootId: root.id,
+                              })
+                                .then(refreshRoots)
+                                .catch((err: unknown) =>
+                                  setRootError(String(err))
+                                );
+                            }}
+                          >
+                            Resume
+                          </button>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              className="icon-btn"
+                              onClick={() => {
+                                setRootError(null);
+                                void invoke("start_root_scan", {
+                                  rootId: root.id,
+                                }).catch((err: unknown) =>
+                                  setRootError(String(err))
+                                );
+                              }}
+                            >
+                              Scan
+                            </button>
+                            <button
+                              type="button"
+                              className="icon-btn"
+                              onClick={() => {
+                                setRootError(null);
+                                void invoke<RootSummary>("pause_root", {
+                                  rootId: root.id,
+                                })
+                                  .then(refreshRoots)
+                                  .catch((err: unknown) =>
+                                    setRootError(String(err))
+                                  );
+                              }}
+                            >
+                              Pause
+                            </button>
+                          </>
+                        )}
+                        <button
+                          type="button"
+                          className="icon-btn danger"
+                          onClick={() => {
+                            setRootError(null);
+                            void invoke("remove_root", { rootId: root.id })
+                              .then(() =>
+                                setRoots((prev) =>
+                                  prev.filter((r) => r.id !== root.id)
+                                )
+                              )
+                              .catch((err: unknown) =>
+                                setRootError(String(err))
+                              );
+                          }}
+                        >
+                          Remove
+                        </button>
+                      </div>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </>
         ) : (
           <form className="settings-form" onSubmit={handleSaveSettings}>
             <label className="field">
@@ -268,6 +506,26 @@ export function App() {
                   setDraftSettings({
                     ...draftSettings,
                     shortcut: e.target.value,
+                  })
+                }
+              />
+            </label>
+
+            <label className="field">
+              <span>Excluded Directories (comma-separated)</span>
+              <input
+                type="text"
+                value={draftSettings.exclusions.excluded_dirs.join(", ")}
+                onChange={(e) =>
+                  setDraftSettings({
+                    ...draftSettings,
+                    exclusions: {
+                      ...draftSettings.exclusions,
+                      excluded_dirs: e.target.value
+                        .split(",")
+                        .map((s) => s.trim())
+                        .filter(Boolean),
+                    },
                   })
                 }
               />
@@ -317,10 +575,8 @@ export function App() {
             {feedback ? <div className="notice-box">{feedback}</div> : null}
 
             <div className="notice-box">
-              <strong>Manual KDE Shortcut Fallback:</strong> In KDE System
-              Settings → Shortcuts → Add Command, bind your shortcut to{" "}
-              <code>findora-desktop --activate</code> to summon the existing
-              instance without spawning duplicate windows.
+              <strong>Manual KDE Shortcut Fallback:</strong> Bind a KDE System
+              Settings custom shortcut to <code>findora-desktop --activate</code>.
             </div>
           </form>
         )}
@@ -330,12 +586,14 @@ export function App() {
         <span>
           <span className={`status-dot ${shortcutStatus.kind}`} />
           {shortcutStatus.kind === "connected"
-            ? `Shortcut active: ${shortcutStatus.trigger}`
+            ? `Shortcut: ${shortcutStatus.trigger}`
             : shortcutStatus.kind === "registering"
-              ? "Registering Wayland shortcut..."
-              : "Shortcut unavailable (manual fallback ready)"}
+              ? "Registering shortcut…"
+              : "Shortcut unavailable"}
         </span>
-        <span>Offline • Esc hide • ↑↓ navigate • Ctrl+, settings</span>
+        <span>
+          {roots.length} root(s) • {totalFiles} files • Esc hide
+        </span>
       </footer>
     </div>
   );

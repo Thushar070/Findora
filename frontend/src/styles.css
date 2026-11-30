@@ -39,8 +39,8 @@ body,
 .search-bar {
   display: flex;
   align-items: center;
-  gap: 0.65rem;
-  padding: 0.85rem 1rem;
+  gap: 0.5rem;
+  padding: 0.75rem 1rem;
   border-bottom: 1px solid var(--border);
   background: var(--surface);
 }
@@ -51,7 +51,7 @@ body,
   outline: none;
   background: transparent;
   color: var(--text);
-  font-size: 1.05rem;
+  font-size: 1rem;
 }
 
 .search-input::placeholder {
@@ -63,14 +63,20 @@ body,
   background: var(--bg);
   color: var(--text-muted);
   border-radius: 6px;
-  padding: 0.35rem 0.6rem;
-  font-size: 0.8rem;
+  padding: 0.32rem 0.6rem;
+  font-size: 0.78rem;
   cursor: pointer;
 }
 
-.icon-btn:hover {
+.icon-btn:hover,
+.icon-btn.active {
   color: var(--text);
   border-color: var(--accent);
+}
+
+.icon-btn.danger:hover {
+  color: var(--err);
+  border-color: var(--err);
 }
 
 .launcher-body {
@@ -80,18 +86,23 @@ body,
 }
 
 .notice-box {
-  padding: 0.75rem 0.9rem;
+  padding: 0.65rem 0.85rem;
   border-radius: 8px;
   border: 1px solid var(--border);
   background: var(--surface);
-  font-size: 0.88rem;
-  line-height: 1.45;
+  font-size: 0.84rem;
+  line-height: 1.4;
   color: var(--text-muted);
-  margin-bottom: 0.75rem;
+  margin-bottom: 0.65rem;
 }
 
 .notice-box strong {
   color: var(--text);
+}
+
+.notice-box.error {
+  border-color: var(--err);
+  color: #f6a6a4;
 }
 
 .action-list {
@@ -107,11 +118,11 @@ body,
   display: flex;
   justify-content: space-between;
   align-items: center;
-  padding: 0.6rem 0.75rem;
+  padding: 0.55rem 0.75rem;
   border-radius: 6px;
   border: 1px solid transparent;
   cursor: pointer;
-  font-size: 0.9rem;
+  font-size: 0.88rem;
 }
 
 .action-item.selected,
@@ -121,37 +132,132 @@ body,
 }
 
 .action-hint {
-  font-size: 0.78rem;
+  font-size: 0.76rem;
   color: var(--text-muted);
+}
+
+.roots-toolbar {
+  display: flex;
+  gap: 0.5rem;
+  margin-bottom: 0.75rem;
+  align-items: center;
+}
+
+.roots-toolbar input[type="text"] {
+  flex: 1;
+  padding: 0.42rem 0.6rem;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 0.84rem;
+}
+
+.root-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.root-card {
+  padding: 0.65rem 0.75rem;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.root-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.root-title {
+  font-weight: 600;
+  font-size: 0.9rem;
+}
+
+.root-path {
+  font-size: 0.76rem;
+  color: var(--text-muted);
+  word-break: break-all;
+}
+
+.root-meta {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 0.76rem;
+  color: var(--text-muted);
+}
+
+.root-actions {
+  display: flex;
+  gap: 0.35rem;
+}
+
+.badge {
+  font-size: 0.72rem;
+  padding: 0.12rem 0.45rem;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  text-transform: uppercase;
+}
+
+.badge.completed {
+  color: var(--ok);
+  border-color: var(--ok);
+}
+
+.badge.scanning {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+
+.badge.paused {
+  color: var(--warn);
+  border-color: var(--warn);
+}
+
+.badge.failed {
+  color: var(--err);
+  border-color: var(--err);
 }
 
 .settings-form {
   display: flex;
   flex-direction: column;
-  gap: 0.85rem;
+  gap: 0.75rem;
 }
 
 .field {
   display: flex;
   flex-direction: column;
-  gap: 0.3rem;
-  font-size: 0.85rem;
+  gap: 0.28rem;
+  font-size: 0.82rem;
 }
 
 .field input[type="text"] {
-  padding: 0.5rem 0.65rem;
+  padding: 0.45rem 0.6rem;
   border-radius: 6px;
   border: 1px solid var(--border);
   background: var(--surface);
   color: var(--text);
-  font-size: 0.9rem;
+  font-size: 0.86rem;
 }
 
 .checkbox-row {
   display: flex;
   align-items: center;
   gap: 0.5rem;
-  font-size: 0.88rem;
+  font-size: 0.84rem;
 }
 
 .settings-actions {
@@ -163,10 +269,10 @@ body,
 .primary-btn {
   border: none;
   border-radius: 6px;
-  padding: 0.45rem 0.85rem;
+  padding: 0.42rem 0.8rem;
   background: var(--accent);
   color: #ffffff;
-  font-size: 0.85rem;
+  font-size: 0.82rem;
   font-weight: 500;
   cursor: pointer;
 }
@@ -175,10 +281,10 @@ body,
   display: flex;
   justify-content: space-between;
   align-items: center;
-  padding: 0.5rem 1rem;
+  padding: 0.45rem 1rem;
   border-top: 1px solid var(--border);
   background: var(--surface);
-  font-size: 0.78rem;
+  font-size: 0.76rem;
   color: var(--text-muted);
 }
 

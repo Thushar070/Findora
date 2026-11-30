@@ -2,11 +2,16 @@
 
 mod instance;
 mod portal;
+mod scanner;
 
+use ashpd::desktop::file_chooser::SelectedFiles;
 use findora_common::{
-    LauncherSettings, ShortcutStatus, default_settings_path, load_settings, save_settings,
-    validate_shortcut_trigger,
+    LauncherSettings, RootSummary, ShortcutStatus, default_database_path, default_settings_path,
+    load_settings, save_settings, validate_shortcut_trigger,
 };
+use findora_filesystem::validate_root_candidate;
+use findora_storage::Storage;
+use scanner::ScanCoordinator;
 use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -18,12 +23,15 @@ struct AppState {
     settings: Mutex<LauncherSettings>,
     shortcut_status: Mutex<ShortcutStatus>,
     shortcut_tx: watch::Sender<String>,
+    storage: Arc<Mutex<Storage>>,
+    coordinator: Arc<ScanCoordinator>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 struct LauncherStatePayload {
     settings: LauncherSettings,
     shortcut_status: ShortcutStatus,
+    roots: Vec<RootSummary>,
 }
 
 #[tauri::command]
@@ -38,9 +46,16 @@ fn get_launcher_state(state: State<'_, Arc<AppState>>) -> Result<LauncherStatePa
         .lock()
         .map_err(|_| "shortcut status lock poisoned".to_string())?
         .clone();
+    let roots = state
+        .storage
+        .lock()
+        .map_err(|_| "storage lock poisoned".to_string())?
+        .list_roots()
+        .map_err(|e| e.to_string())?;
     Ok(LauncherStatePayload {
         settings,
         shortcut_status,
+        roots,
     })
 }
 
@@ -88,6 +103,165 @@ fn retry_shortcut_registration(state: State<'_, Arc<AppState>>) -> Result<(), St
         .shortcut_tx
         .send(shortcut)
         .map_err(|e| format!("failed to trigger shortcut re-registration: {e}"))
+}
+
+#[tauri::command]
+async fn pick_folder() -> Result<Option<String>, String> {
+    let request = SelectedFiles::open_file()
+        .title("Select Folder for Findora to Index")
+        .directory(true)
+        .modal(true);
+    let response = request
+        .send()
+        .await
+        .map_err(|e| format!("folder dialog error: {e}"))?
+        .response()
+        .map_err(|e| format!("folder dialog cancelled or failed: {e}"))?;
+
+    let first_path = response
+        .uris()
+        .first()
+        .and_then(|uri| uri.to_file_path().ok())
+        .map(|p| p.to_string_lossy().into_owned());
+    Ok(first_path)
+}
+
+#[tauri::command]
+fn list_roots(state: State<'_, Arc<AppState>>) -> Result<Vec<RootSummary>, String> {
+    state
+        .storage
+        .lock()
+        .map_err(|_| "storage lock poisoned".to_string())?
+        .list_roots()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn add_root(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    path: String,
+) -> Result<RootSummary, String> {
+    let existing_paths: Vec<String> = {
+        let db = state
+            .storage
+            .lock()
+            .map_err(|_| "storage lock poisoned".to_string())?;
+        db.list_roots()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|r| r.path)
+            .collect()
+    };
+
+    let validated = validate_root_candidate(std::path::Path::new(&path), &existing_paths)
+        .map_err(|e| e.to_string())?;
+
+    let root = {
+        let mut db = state
+            .storage
+            .lock()
+            .map_err(|_| "storage lock poisoned".to_string())?;
+        db.add_root(
+            &validated.display_path,
+            &validated.path_bytes,
+            &validated.display_name,
+        )
+        .map_err(|e| e.to_string())?
+    };
+
+    let exclusions = state
+        .settings
+        .lock()
+        .map_err(|_| "settings lock poisoned".to_string())?
+        .exclusions
+        .clone();
+
+    scanner::spawn_root_scan(
+        app,
+        Arc::clone(&state.coordinator),
+        Arc::clone(&state.storage),
+        root.id,
+        exclusions,
+    )?;
+
+    Ok(root)
+}
+
+#[tauri::command]
+fn start_root_scan(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    root_id: i64,
+) -> Result<(), String> {
+    let exclusions = state
+        .settings
+        .lock()
+        .map_err(|_| "settings lock poisoned".to_string())?
+        .exclusions
+        .clone();
+
+    scanner::spawn_root_scan(
+        app,
+        Arc::clone(&state.coordinator),
+        Arc::clone(&state.storage),
+        root_id,
+        exclusions,
+    )
+}
+
+#[tauri::command]
+fn pause_root(state: State<'_, Arc<AppState>>, root_id: i64) -> Result<RootSummary, String> {
+    state.coordinator.cancel_if_running(root_id);
+    let mut db = state
+        .storage
+        .lock()
+        .map_err(|_| "storage lock poisoned".to_string())?;
+    db.set_root_paused(root_id, true).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn resume_root(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    root_id: i64,
+) -> Result<RootSummary, String> {
+    let updated = {
+        let mut db = state
+            .storage
+            .lock()
+            .map_err(|_| "storage lock poisoned".to_string())?;
+        db.set_root_paused(root_id, false)
+            .map_err(|e| e.to_string())?
+    };
+
+    if !state.coordinator.is_scanning(root_id) {
+        let exclusions = state
+            .settings
+            .lock()
+            .map_err(|_| "settings lock poisoned".to_string())?
+            .exclusions
+            .clone();
+        scanner::spawn_root_scan(
+            app,
+            Arc::clone(&state.coordinator),
+            Arc::clone(&state.storage),
+            root_id,
+            exclusions,
+        )?;
+    }
+
+    Ok(updated)
+}
+
+#[tauri::command]
+fn remove_root(state: State<'_, Arc<AppState>>, root_id: i64) -> Result<(), String> {
+    state.coordinator.cancel_if_running(root_id);
+    let mut db = state
+        .storage
+        .lock()
+        .map_err(|_| "storage lock poisoned".to_string())?;
+    db.remove_root(root_id).map_err(|e| e.to_string())
 }
 
 fn present_main_window(app: &AppHandle) {
@@ -142,6 +316,11 @@ fn main() {
         eprintln!("[findora] failed to load settings, using defaults: {err}");
         LauncherSettings::default()
     });
+    let db_path = default_database_path();
+    let storage = Arc::new(Mutex::new(
+        Storage::open(&db_path).expect("failed to open Findora SQLite database"),
+    ));
+    let coordinator = Arc::new(ScanCoordinator::default());
     let (shortcut_tx, shortcut_rx) = watch::channel(initial_settings.shortcut.clone());
 
     let app_state = Arc::new(AppState {
@@ -149,6 +328,8 @@ fn main() {
         settings: Mutex::new(initial_settings.clone()),
         shortcut_status: Mutex::new(ShortcutStatus::Registering),
         shortcut_tx,
+        storage,
+        coordinator,
     });
 
     let state_for_blur = Arc::clone(&app_state);
@@ -162,6 +343,13 @@ fn main() {
             show_launcher,
             update_settings,
             retry_shortcut_registration,
+            pick_folder,
+            list_roots,
+            add_root,
+            start_root_scan,
+            pause_root,
+            resume_root,
+            remove_root,
         ])
         .setup(move |app| {
             if let Some(listener) = listener {
