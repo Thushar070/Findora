@@ -14,6 +14,7 @@ findora-common = { path = "../crates/findora-common" }
 findora-embeddings = { path = "../crates/findora-embeddings" }
 findora-extract = { path = "../crates/findora-extract" }
 findora-filesystem = { path = "../crates/findora-filesystem" }
+findora-parse = { path = "../crates/findora-parse" }
 findora-search = { path = "../crates/findora-search" }
 findora-storage = { path = "../crates/findora-storage" }
 futures-util = "0.3"

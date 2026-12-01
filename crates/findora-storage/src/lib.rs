@@ -2,7 +2,7 @@
 
 use findora_common::{
     DEFAULT_MODEL_DIMS, EmbeddingIndexStats, EntryType, FindoraError, RootStatus, RootSummary,
-    SearchFilters,
+    SearchFilters, StructuredMatchInfo,
 };
 use rusqlite::{Connection, OptionalExtension, params, types::Value};
 use std::collections::HashMap;
@@ -142,6 +142,86 @@ pub struct VectorSearchHit {
     pub chunk_index: usize,
     pub chunk_text: String,
     pub cosine_similarity: f64,
+}
+
+/// Candidate file awaiting structured AST / document parsing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseCandidate {
+    pub entry_id: i64,
+    pub root_id: i64,
+    pub path_bytes: Vec<u8>,
+    pub name: String,
+    pub extension: Option<String>,
+    pub size_bytes: i64,
+    pub modified_ts: Option<i64>,
+    pub source_hash: String,
+}
+
+/// Parsed source-code symbol ready for persistence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SymbolInput {
+    pub name: String,
+    pub kind: String,
+    pub language: String,
+    pub parent_symbol: Option<String>,
+    pub signature: Option<String>,
+    pub visibility: Option<String>,
+    pub doc_comment: Option<String>,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub start_byte: usize,
+    pub end_byte: usize,
+}
+
+/// Parsed symbol relationship (import, inheritance, call, etc.).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelationshipInput {
+    pub source_symbol: Option<String>,
+    pub relationship_kind: String,
+    pub target_name: String,
+    pub alias: Option<String>,
+    pub inferred: bool,
+    pub start_line: usize,
+}
+
+/// Parsed document section (heading, page, table, etc.).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocumentSectionInput {
+    pub heading: Option<String>,
+    pub heading_level: usize,
+    pub section_kind: String,
+    pub page_number: Option<usize>,
+    pub start_line: Option<usize>,
+    pub end_line: Option<usize>,
+    pub content_preview: String,
+}
+
+/// Kind of structured match found in SQLite.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StructuredHitKind {
+    SymbolExact,
+    SymbolSignature,
+    DocumentHeading,
+    ImportMatch,
+}
+
+/// Structured hit returned from `symbols`, `symbol_relationships`, or `document_sections`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StructuredSearchHit {
+    pub entry_id: i64,
+    pub root_id: i64,
+    pub root_name: String,
+    pub root_path: String,
+    pub name: String,
+    pub relative_path: String,
+    pub path_bytes: Vec<u8>,
+    pub extension: Option<String>,
+    pub entry_type: EntryType,
+    pub size_bytes: i64,
+    pub modified_ts: Option<i64>,
+    pub hit_kind: StructuredHitKind,
+    pub info: StructuredMatchInfo,
+    pub preview: String,
 }
 
 /// SQLite storage wrapper for roots, entries, extracted content, FTS5, and vectors.
@@ -369,6 +449,79 @@ impl Storage {
             tx.execute(
                 "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
                 params![3i64, "chunks_and_sqlite_vec", now_unix_secs()],
+            )
+            .map_err(map_sqlite_err)?;
+            tx.commit().map_err(map_sqlite_err)?;
+        }
+
+        if current < 4 {
+            let tx = self.conn.transaction().map_err(map_sqlite_err)?;
+            tx.execute_batch(
+                "CREATE TABLE symbols (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    entry_id INTEGER NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
+                    root_id INTEGER NOT NULL REFERENCES roots(id) ON DELETE CASCADE,
+                    name TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    language TEXT NOT NULL,
+                    parent_symbol TEXT,
+                    signature TEXT,
+                    visibility TEXT,
+                    doc_comment TEXT,
+                    start_line INTEGER NOT NULL,
+                    end_line INTEGER NOT NULL,
+                    start_byte INTEGER NOT NULL,
+                    end_byte INTEGER NOT NULL
+                );
+
+                CREATE TABLE symbol_relationships (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    entry_id INTEGER NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
+                    root_id INTEGER NOT NULL REFERENCES roots(id) ON DELETE CASCADE,
+                    source_symbol TEXT,
+                    relationship_kind TEXT NOT NULL,
+                    target_name TEXT NOT NULL,
+                    alias TEXT,
+                    inferred INTEGER NOT NULL DEFAULT 0,
+                    start_line INTEGER NOT NULL
+                );
+
+                CREATE TABLE document_sections (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    entry_id INTEGER NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
+                    root_id INTEGER NOT NULL REFERENCES roots(id) ON DELETE CASCADE,
+                    heading TEXT,
+                    heading_level INTEGER NOT NULL DEFAULT 0,
+                    section_kind TEXT NOT NULL,
+                    page_number INTEGER,
+                    start_line INTEGER,
+                    end_line INTEGER,
+                    content_preview TEXT NOT NULL
+                );
+
+                CREATE TABLE entry_parse_state (
+                    entry_id INTEGER PRIMARY KEY REFERENCES entries(id) ON DELETE CASCADE,
+                    root_id INTEGER NOT NULL REFERENCES roots(id) ON DELETE CASCADE,
+                    parser_version INTEGER NOT NULL,
+                    source_hash TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    error_message TEXT,
+                    parsed_at INTEGER NOT NULL
+                );
+
+                CREATE INDEX idx_symbols_name ON symbols(LOWER(name));
+                CREATE INDEX idx_symbols_entry ON symbols(entry_id);
+                CREATE INDEX idx_rel_target ON symbol_relationships(LOWER(target_name));
+                CREATE INDEX idx_rel_entry ON symbol_relationships(entry_id);
+                CREATE INDEX idx_sections_heading ON document_sections(LOWER(heading));
+                CREATE INDEX idx_sections_entry ON document_sections(entry_id);
+                CREATE INDEX idx_parse_state_root ON entry_parse_state(root_id);",
+            )
+            .map_err(map_sqlite_err)?;
+
+            tx.execute(
+                "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
+                params![4i64, "structured_symbols_and_sections", now_unix_secs()],
             )
             .map_err(map_sqlite_err)?;
             tx.commit().map_err(map_sqlite_err)?;
@@ -1314,6 +1467,494 @@ impl Storage {
         tx.commit().map_err(map_sqlite_err)?;
         Ok(())
     }
+
+    /// Returns file entries that need structured AST/document parsing for `parser_version`.
+    pub fn entries_needing_parsing(
+        &self,
+        root_id: Option<i64>,
+        parser_version: i64,
+        limit: usize,
+    ) -> Result<Vec<ParseCandidate>, FindoraError> {
+        let mut sql = String::from(
+            "SELECT e.id, e.root_id, e.path_bytes, e.name, e.extension, e.size_bytes, e.modified_ts
+             FROM entries e
+             JOIN roots r ON r.id = e.root_id
+             LEFT JOIN entry_parse_state p ON p.entry_id = e.id
+             WHERE e.entry_type = 'file'
+               AND r.paused = 0",
+        );
+        let mut bind_vals: Vec<Value> = Vec::new();
+        if let Some(rid) = root_id {
+            sql.push_str(" AND e.root_id = ?");
+            bind_vals.push(Value::Integer(rid));
+        }
+        sql.push_str(
+            " AND (
+                p.entry_id IS NULL
+                OR p.parser_version != ?
+                OR p.source_hash != (CAST(e.size_bytes AS TEXT) || ':' || COALESCE(CAST(e.modified_ts AS TEXT), '0'))
+            )
+            ORDER BY e.id ASC
+            LIMIT ?",
+        );
+        bind_vals.push(Value::Integer(parser_version));
+        bind_vals.push(Value::Integer(limit as i64));
+
+        let mut stmt = self.conn.prepare(&sql).map_err(map_sqlite_err)?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(bind_vals), |r| {
+                let sz: i64 = r.get(5)?;
+                let mt: Option<i64> = r.get(6)?;
+                let source_hash = format!("{sz}:{}", mt.unwrap_or(0));
+                Ok(ParseCandidate {
+                    entry_id: r.get(0)?,
+                    root_id: r.get(1)?,
+                    path_bytes: r.get(2)?,
+                    name: r.get(3)?,
+                    extension: r.get(4)?,
+                    size_bytes: sz,
+                    modified_ts: mt,
+                    source_hash,
+                })
+            })
+            .map_err(map_sqlite_err)?;
+
+        rows.collect::<Result<Vec<_>, _>>().map_err(map_sqlite_err)
+    }
+
+    /// Transactionally replaces all symbols, relationships, and document sections for `entry_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn replace_entry_structure(
+        &mut self,
+        entry_id: i64,
+        root_id: i64,
+        parser_version: i64,
+        source_hash: &str,
+        status: &str,
+        error_message: Option<&str>,
+        symbols: &[SymbolInput],
+        relationships: &[RelationshipInput],
+        sections: &[DocumentSectionInput],
+    ) -> Result<bool, FindoraError> {
+        let tx = self.conn.transaction().map_err(map_sqlite_err)?;
+        let exists: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM entries WHERE id = ?1 AND root_id = ?2",
+                params![entry_id, root_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(map_sqlite_err)?;
+        if exists.is_none() {
+            return Ok(false);
+        }
+
+        tx.execute("DELETE FROM symbols WHERE entry_id = ?1", params![entry_id])
+            .map_err(map_sqlite_err)?;
+        tx.execute(
+            "DELETE FROM symbol_relationships WHERE entry_id = ?1",
+            params![entry_id],
+        )
+        .map_err(map_sqlite_err)?;
+        tx.execute(
+            "DELETE FROM document_sections WHERE entry_id = ?1",
+            params![entry_id],
+        )
+        .map_err(map_sqlite_err)?;
+
+        if !symbols.is_empty() {
+            let mut stmt = tx
+                .prepare_cached(
+                    "INSERT INTO symbols (
+                        entry_id, root_id, name, kind, language, parent_symbol,
+                        signature, visibility, doc_comment, start_line, end_line, start_byte, end_byte
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                )
+                .map_err(map_sqlite_err)?;
+            for s in symbols {
+                stmt.execute(params![
+                    entry_id,
+                    root_id,
+                    s.name,
+                    s.kind,
+                    s.language,
+                    s.parent_symbol,
+                    s.signature,
+                    s.visibility,
+                    s.doc_comment,
+                    s.start_line as i64,
+                    s.end_line as i64,
+                    s.start_byte as i64,
+                    s.end_byte as i64,
+                ])
+                .map_err(map_sqlite_err)?;
+            }
+        }
+
+        if !relationships.is_empty() {
+            let mut stmt = tx
+                .prepare_cached(
+                    "INSERT INTO symbol_relationships (
+                        entry_id, root_id, source_symbol, relationship_kind,
+                        target_name, alias, inferred, start_line
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                )
+                .map_err(map_sqlite_err)?;
+            for rel in relationships {
+                stmt.execute(params![
+                    entry_id,
+                    root_id,
+                    rel.source_symbol,
+                    rel.relationship_kind,
+                    rel.target_name,
+                    rel.alias,
+                    i64::from(rel.inferred),
+                    rel.start_line as i64,
+                ])
+                .map_err(map_sqlite_err)?;
+            }
+        }
+
+        if !sections.is_empty() {
+            let mut stmt = tx
+                .prepare_cached(
+                    "INSERT INTO document_sections (
+                        entry_id, root_id, heading, heading_level, section_kind,
+                        page_number, start_line, end_line, content_preview
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                )
+                .map_err(map_sqlite_err)?;
+            for sec in sections {
+                stmt.execute(params![
+                    entry_id,
+                    root_id,
+                    sec.heading,
+                    sec.heading_level as i64,
+                    sec.section_kind,
+                    sec.page_number.map(|p| p as i64),
+                    sec.start_line.map(|l| l as i64),
+                    sec.end_line.map(|l| l as i64),
+                    sec.content_preview,
+                ])
+                .map_err(map_sqlite_err)?;
+            }
+        }
+
+        tx.execute(
+            "INSERT INTO entry_parse_state (
+                entry_id, root_id, parser_version, source_hash, status, error_message, parsed_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            ON CONFLICT(entry_id) DO UPDATE SET
+                parser_version = excluded.parser_version,
+                source_hash = excluded.source_hash,
+                status = excluded.status,
+                error_message = excluded.error_message,
+                parsed_at = excluded.parsed_at",
+            params![
+                entry_id,
+                root_id,
+                parser_version,
+                source_hash,
+                status,
+                error_message,
+                now_unix_secs(),
+            ],
+        )
+        .map_err(map_sqlite_err)?;
+
+        tx.commit().map_err(map_sqlite_err)?;
+        Ok(true)
+    }
+
+    /// Searches structured symbols, imports/relationships, and document headings/pages.
+    pub fn search_structured(
+        &self,
+        terms: &[String],
+        filters: &SearchFilters,
+        limit: usize,
+    ) -> Result<Vec<StructuredSearchHit>, FindoraError> {
+        if terms.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut by_entry: HashMap<i64, (u8, StructuredSearchHit)> = HashMap::new();
+        let clean_terms: Vec<String> = terms
+            .iter()
+            .map(|t| t.trim().to_ascii_lowercase())
+            .filter(|t| !t.is_empty())
+            .collect();
+        if clean_terms.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // 1. Symbols (exact or substring on name/signature)
+        {
+            let mut sql = String::from(
+                "SELECT e.id, e.root_id, r.display_name, r.path, e.name, e.relative_path, e.path_bytes,
+                        e.extension, e.entry_type, e.size_bytes, e.modified_ts,
+                        s.name, s.kind, s.language, s.signature, s.start_line, s.end_line
+                 FROM symbols s
+                 JOIN entries e ON e.id = s.entry_id
+                 JOIN roots r ON r.id = e.root_id
+                 WHERE 1=1",
+            );
+            let mut bind_vals: Vec<Value> = Vec::new();
+            append_filter_clauses(&mut sql, &mut bind_vals, filters);
+
+            sql.push_str(" AND (");
+            for (idx, t) in clean_terms.iter().enumerate() {
+                if idx > 0 {
+                    sql.push_str(" OR ");
+                }
+                let pat = format!("%{}%", escape_like(t));
+                sql.push_str("(LOWER(s.name) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(s.signature, '')) LIKE ? ESCAPE '\\')");
+                bind_vals.push(Value::Text(pat.clone()));
+                bind_vals.push(Value::Text(pat));
+            }
+            sql.push_str(") LIMIT ?");
+            bind_vals.push(Value::Integer((limit * 3) as i64));
+
+            let mut stmt = self.conn.prepare(&sql).map_err(map_sqlite_err)?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(bind_vals), |row| {
+                    let et_str: String = row.get(8)?;
+                    let sym_name: String = row.get(11)?;
+                    let sym_kind: String = row.get(12)?;
+                    let lang: String = row.get(13)?;
+                    let sig: Option<String> = row.get(14)?;
+                    let start_line = row.get::<_, i64>(15)? as usize;
+                    let end_line = row.get::<_, i64>(16)? as usize;
+
+                    let exact = clean_terms.iter().any(|t| sym_name.eq_ignore_ascii_case(t));
+                    let (hit_kind, prio) = if exact {
+                        (StructuredHitKind::SymbolExact, 4u8)
+                    } else {
+                        (StructuredHitKind::SymbolSignature, 3u8)
+                    };
+                    let preview = sig
+                        .clone()
+                        .unwrap_or_else(|| format!("{sym_kind} {sym_name}"));
+                    Ok((
+                        prio,
+                        StructuredSearchHit {
+                            entry_id: row.get(0)?,
+                            root_id: row.get(1)?,
+                            root_name: row.get(2)?,
+                            root_path: row.get(3)?,
+                            name: row.get(4)?,
+                            relative_path: row.get(5)?,
+                            path_bytes: row.get(6)?,
+                            extension: row.get(7)?,
+                            entry_type: EntryType::from_db(&et_str),
+                            size_bytes: row.get(9)?,
+                            modified_ts: row.get(10)?,
+                            hit_kind,
+                            info: StructuredMatchInfo {
+                                symbol_name: Some(sym_name),
+                                symbol_kind: Some(sym_kind),
+                                language: Some(lang),
+                                signature: sig,
+                                start_line: Some(start_line),
+                                end_line: Some(end_line),
+                                section_heading: None,
+                                page_number: None,
+                            },
+                            preview,
+                        },
+                    ))
+                })
+                .map_err(map_sqlite_err)?;
+
+            for r in rows {
+                let (prio, hit) = r.map_err(map_sqlite_err)?;
+                by_entry
+                    .entry(hit.entry_id)
+                    .and_modify(|(p, existing)| {
+                        if prio > *p {
+                            *p = prio;
+                            *existing = hit.clone();
+                        }
+                    })
+                    .or_insert((prio, hit));
+            }
+        }
+
+        // 2. Document sections (headings & page previews)
+        {
+            let mut sql = String::from(
+                "SELECT e.id, e.root_id, r.display_name, r.path, e.name, e.relative_path, e.path_bytes,
+                        e.extension, e.entry_type, e.size_bytes, e.modified_ts,
+                        d.heading, d.page_number, d.start_line, d.end_line, d.content_preview
+                 FROM document_sections d
+                 JOIN entries e ON e.id = d.entry_id
+                 JOIN roots r ON r.id = e.root_id
+                 WHERE d.heading IS NOT NULL",
+            );
+            let mut bind_vals: Vec<Value> = Vec::new();
+            append_filter_clauses(&mut sql, &mut bind_vals, filters);
+
+            sql.push_str(" AND (");
+            for (idx, t) in clean_terms.iter().enumerate() {
+                if idx > 0 {
+                    sql.push_str(" OR ");
+                }
+                let pat = format!("%{}%", escape_like(t));
+                sql.push_str("LOWER(d.heading) LIKE ? ESCAPE '\\'");
+                bind_vals.push(Value::Text(pat));
+            }
+            sql.push_str(") LIMIT ?");
+            bind_vals.push(Value::Integer((limit * 2) as i64));
+
+            let mut stmt = self.conn.prepare(&sql).map_err(map_sqlite_err)?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(bind_vals), |row| {
+                    let et_str: String = row.get(8)?;
+                    let heading: Option<String> = row.get(11)?;
+                    let page_number = row.get::<_, Option<i64>>(12)?.map(|p| p as usize);
+                    let start_line = row.get::<_, Option<i64>>(13)?.map(|l| l as usize);
+                    let end_line = row.get::<_, Option<i64>>(14)?.map(|l| l as usize);
+                    let preview: String = row.get(15)?;
+                    Ok((
+                        2u8,
+                        StructuredSearchHit {
+                            entry_id: row.get(0)?,
+                            root_id: row.get(1)?,
+                            root_name: row.get(2)?,
+                            root_path: row.get(3)?,
+                            name: row.get(4)?,
+                            relative_path: row.get(5)?,
+                            path_bytes: row.get(6)?,
+                            extension: row.get(7)?,
+                            entry_type: EntryType::from_db(&et_str),
+                            size_bytes: row.get(9)?,
+                            modified_ts: row.get(10)?,
+                            hit_kind: StructuredHitKind::DocumentHeading,
+                            info: StructuredMatchInfo {
+                                symbol_name: None,
+                                symbol_kind: None,
+                                language: None,
+                                signature: None,
+                                start_line,
+                                end_line,
+                                section_heading: heading,
+                                page_number,
+                            },
+                            preview,
+                        },
+                    ))
+                })
+                .map_err(map_sqlite_err)?;
+
+            for r in rows {
+                let (prio, hit) = r.map_err(map_sqlite_err)?;
+                by_entry.entry(hit.entry_id).or_insert((prio, hit));
+            }
+        }
+
+        // 3. Imports & relationships
+        {
+            let mut sql = String::from(
+                "SELECT e.id, e.root_id, r.display_name, r.path, e.name, e.relative_path, e.path_bytes,
+                        e.extension, e.entry_type, e.size_bytes, e.modified_ts,
+                        rel.relationship_kind, rel.target_name, rel.start_line
+                 FROM symbol_relationships rel
+                 JOIN entries e ON e.id = rel.entry_id
+                 JOIN roots r ON r.id = e.root_id
+                 WHERE rel.relationship_kind IN ('import', 'inherits', 'implements')",
+            );
+            let mut bind_vals: Vec<Value> = Vec::new();
+            append_filter_clauses(&mut sql, &mut bind_vals, filters);
+
+            sql.push_str(" AND (");
+            for (idx, t) in clean_terms.iter().enumerate() {
+                if idx > 0 {
+                    sql.push_str(" OR ");
+                }
+                let pat = format!("%{}%", escape_like(t));
+                sql.push_str("LOWER(rel.target_name) LIKE ? ESCAPE '\\'");
+                bind_vals.push(Value::Text(pat));
+            }
+            sql.push_str(") LIMIT ?");
+            bind_vals.push(Value::Integer((limit * 2) as i64));
+
+            let mut stmt = self.conn.prepare(&sql).map_err(map_sqlite_err)?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(bind_vals), |row| {
+                    let et_str: String = row.get(8)?;
+                    let rel_kind: String = row.get(11)?;
+                    let target: String = row.get(12)?;
+                    let line = row.get::<_, i64>(13)? as usize;
+                    Ok((
+                        1u8,
+                        StructuredSearchHit {
+                            entry_id: row.get(0)?,
+                            root_id: row.get(1)?,
+                            root_name: row.get(2)?,
+                            root_path: row.get(3)?,
+                            name: row.get(4)?,
+                            relative_path: row.get(5)?,
+                            path_bytes: row.get(6)?,
+                            extension: row.get(7)?,
+                            entry_type: EntryType::from_db(&et_str),
+                            size_bytes: row.get(9)?,
+                            modified_ts: row.get(10)?,
+                            hit_kind: StructuredHitKind::ImportMatch,
+                            info: StructuredMatchInfo {
+                                symbol_name: Some(target.clone()),
+                                symbol_kind: Some(rel_kind.clone()),
+                                language: None,
+                                signature: None,
+                                start_line: Some(line),
+                                end_line: Some(line),
+                                section_heading: None,
+                                page_number: None,
+                            },
+                            preview: format!("{rel_kind} {target}"),
+                        },
+                    ))
+                })
+                .map_err(map_sqlite_err)?;
+
+            for r in rows {
+                let (prio, hit) = r.map_err(map_sqlite_err)?;
+                by_entry.entry(hit.entry_id).or_insert((prio, hit));
+            }
+        }
+
+        let mut results: Vec<StructuredSearchHit> =
+            by_entry.into_values().map(|(_, h)| h).collect();
+        results.truncate(limit);
+        Ok(results)
+    }
+
+    /// Returns `(symbol_count, relationship_count, section_count)` for `root_id`.
+    pub fn count_structured_for_root(&self, root_id: i64) -> Result<(i64, i64, i64), FindoraError> {
+        let sym: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM symbols WHERE root_id = ?1",
+                params![root_id],
+                |r| r.get(0),
+            )
+            .map_err(map_sqlite_err)?;
+        let rel: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM symbol_relationships WHERE root_id = ?1",
+                params![root_id],
+                |r| r.get(0),
+            )
+            .map_err(map_sqlite_err)?;
+        let sec: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM document_sections WHERE root_id = ?1",
+                params![root_id],
+                |r| r.get(0),
+            )
+            .map_err(map_sqlite_err)?;
+        Ok((sym, rel, sec))
+    }
 }
 
 fn escape_like(input: &str) -> String {
@@ -1390,7 +2031,7 @@ mod tests {
 
         let root_id = {
             let mut db = Storage::open(&db_path).expect("open db");
-            assert_eq!(db.schema_version().expect("version"), 3);
+            assert_eq!(db.schema_version().expect("version"), 4);
 
             let root = db
                 .add_root("/tmp/project_a", b"/tmp/project_a", "project_a")
@@ -1624,5 +2265,95 @@ mod tests {
         assert_eq!(hits_after[0].root_id, r2_id);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn structured_symbols_relationships_sections_and_cascade_cleanup() {
+        let mut db = Storage::open_in_memory().expect("open");
+        let r1 = db.add_root("/tmp/r1", b"/tmp/r1", "r1").expect("r1");
+        let h = db.begin_scan(r1.id).expect("scan");
+        db.upsert_entries_batch(
+            r1.id,
+            h.scan_gen,
+            &[sample_entry("auth.rs", "auth.rs", EntryType::File)],
+        )
+        .expect("upsert");
+        db.finish_scan(r1.id, h, RootStatus::Completed, 1, 0, 0, None)
+            .expect("finish");
+
+        let parse_cands = db
+            .entries_needing_parsing(Some(r1.id), 1, 10)
+            .expect("cands");
+        assert_eq!(parse_cands.len(), 1);
+        let entry_id = parse_cands[0].entry_id;
+
+        db.replace_entry_structure(
+            entry_id,
+            r1.id,
+            1,
+            &parse_cands[0].source_hash,
+            "ok",
+            None,
+            &[SymbolInput {
+                name: "authenticate".to_string(),
+                kind: "function".to_string(),
+                language: "rust".to_string(),
+                parent_symbol: None,
+                signature: Some("pub fn authenticate(token: &str) -> bool".to_string()),
+                visibility: Some("pub".to_string()),
+                doc_comment: None,
+                start_line: 3,
+                end_line: 10,
+                start_byte: 20,
+                end_byte: 120,
+            }],
+            &[RelationshipInput {
+                source_symbol: None,
+                relationship_kind: "import".to_string(),
+                target_name: "supabase_auth".to_string(),
+                alias: None,
+                inferred: false,
+                start_line: 1,
+            }],
+            &[DocumentSectionInput {
+                heading: Some("Authentication Flow".to_string()),
+                heading_level: 1,
+                section_kind: "heading".to_string(),
+                page_number: None,
+                start_line: Some(1),
+                end_line: Some(10),
+                content_preview: "Token verification".to_string(),
+            }],
+        )
+        .expect("replace");
+
+        // Second query with same hash & parser_version must skip unchanged file
+        assert!(
+            db.entries_needing_parsing(Some(r1.id), 1, 10)
+                .expect("skip")
+                .is_empty()
+        );
+
+        let sym_hits = db
+            .search_structured(&["authenticate".to_string()], &SearchFilters::default(), 10)
+            .expect("sym search");
+        assert_eq!(sym_hits.len(), 1);
+        assert_eq!(sym_hits[0].hit_kind, StructuredHitKind::SymbolExact);
+
+        let imp_hits = db
+            .search_structured(&["supabase".to_string()], &SearchFilters::default(), 10)
+            .expect("imp search");
+        assert_eq!(imp_hits.len(), 1);
+        assert_eq!(imp_hits[0].hit_kind, StructuredHitKind::ImportMatch);
+
+        assert_eq!(
+            db.count_structured_for_root(r1.id).expect("counts"),
+            (1, 1, 1)
+        );
+        db.remove_root(r1.id).expect("remove r1");
+        assert_eq!(
+            db.count_structured_for_root(r1.id).expect("cleared"),
+            (0, 0, 0)
+        );
     }
 }

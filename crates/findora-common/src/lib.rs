@@ -303,6 +303,10 @@ pub enum MatchCategory {
     FilenamePrefix,
     FilenameSubstring,
     RelativePath,
+    SymbolExact,
+    SymbolSignature,
+    DocumentHeading,
+    ImportMatch,
     FullText,
     Semantic,
     Hybrid,
@@ -377,6 +381,19 @@ pub fn default_model_dir() -> PathBuf {
     PathBuf::from("models").join("bge-small-en-v1.5")
 }
 
+/// Structured location & symbol metadata attached to a search result when available.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StructuredMatchInfo {
+    pub symbol_name: Option<String>,
+    pub symbol_kind: Option<String>,
+    pub language: Option<String>,
+    pub signature: Option<String>,
+    pub start_line: Option<usize>,
+    pub end_line: Option<usize>,
+    pub section_heading: Option<String>,
+    pub page_number: Option<usize>,
+}
+
 /// Single search result returned to the launcher UI.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SearchResult {
@@ -394,6 +411,7 @@ pub struct SearchResult {
     pub snippet: Option<String>,
     pub match_reason: String,
     pub score: f64,
+    pub structured: Option<StructuredMatchInfo>,
 }
 
 /// Search response returned by the backend.

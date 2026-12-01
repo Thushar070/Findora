@@ -1,0 +1,24 @@
+[package]
+name = "findora-parse"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+findora-common = { path = "../findora-common" }
+findora-storage = { path = "../findora-storage" }
+lopdf = "0.42"
+pulldown-cmark = "0.13"
+quick-xml = "0.42"
+tree-sitter = "0.25"
+tree-sitter-c = "0.24"
+tree-sitter-cpp = "0.23"
+tree-sitter-css = "0.25"
+tree-sitter-html = "0.23"
+tree-sitter-java = "0.23"
+tree-sitter-javascript = "0.25"
+tree-sitter-python = "0.25"
+tree-sitter-rust = "0.24"
+tree-sitter-typescript = "0.23"
+zip = { version = "9.9", default-features = false, features = ["deflate"] }

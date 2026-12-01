@@ -5,6 +5,7 @@ members = [
     "crates/findora-embeddings",
     "crates/findora-extract",
     "crates/findora-filesystem",
+    "crates/findora-parse",
     "crates/findora-search",
     "crates/findora-storage",
     "src-tauri",

@@ -4,14 +4,15 @@
 
 Findora is a fully offline, local-first semantic filesystem search and navigation application for Linux (primary target: Kali Linux Rolling, KDE Plasma 6, Wayland, x86_64).
 
-## Current Status: Phase 4 (Local Embeddings & Semantic Search)
+## Current Status: Phase 5 (Document & Source-Code Understanding)
 
 Implemented:
 - **Phase 0:** Cargo workspace, React + TypeScript + Vite frontend, CI workflow, and offline/storage/watcher/Wayland feasibility prototypes.
 - **Phase 1:** Global launcher shell with single-instance Unix socket (`--activate` support), XDG Desktop Portal `GlobalShortcuts` integration (`Ctrl+Shift+Space` default), local settings persistence, `Escape` dismissal, and keyboard navigation.
 - **Phase 2:** User-selected indexing roots (`crates/findora-filesystem`, `crates/findora-storage`), native XDG Portal folder picker, iterative root-bounded traversal with configurable exclusions, SQLite metadata persistence, pause/resume/remove lifecycle, and real-time scan progress UI.
 - **Phase 3:** Local content extraction (`crates/findora-extract`: plain text/source, DOCX, PDF), SQLite FTS5 indexing (`entries_fts` with BM25 & snippets), metadata + full-text search, root-validated desktop file actions, and debounced launcher search UI.
-- **Phase 4:** Fully offline local embeddings (`crates/findora-embeddings` with `BAAI/bge-small-en-v1.5`, SHA-256 verification, and context-preserving chunking), persistent `sqlite-vec` cosine vector storage, Reciprocal Rank Fusion (RRF) hybrid search (`crates/findora-search`), incremental background embedding indexing (`src-tauri/src/embedder.rs`), and model status / search mode controls in the launcher UI.
+- **Phase 4:** Fully offline local embeddings (`crates/findora-embeddings` with `BAAI/bge-small-en-v1.5`, SHA-256 verification, and context-preserving chunking), persistent `sqlite-vec` cosine vector storage, Reciprocal Rank Fusion (RRF) hybrid search (`crates/findora-search`), incremental background embedding indexing (`src-tauri/src/embedder.rs`), and model status / search mode controls.
+- **Phase 5:** Structured AST & document understanding (`crates/findora-parse` with Tree-sitter for Rust, Python, Java, JS, TS, TSX, C, C++, HTML, CSS, plus SQL, Markdown/MDX, DOCX, and page-level PDF), SQLite V4 `symbols` / `symbol_relationships` / `document_sections` storage, incremental parsing, and structure-aware hybrid search & UI presentation.
 
 ## System Prerequisites (Debian / Kali Linux)
 

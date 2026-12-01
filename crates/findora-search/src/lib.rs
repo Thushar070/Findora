@@ -3,7 +3,7 @@
 use findora_common::{
     EntryType, FindoraError, MatchCategory, SearchFilters, SearchMode, SearchResponse, SearchResult,
 };
-use findora_storage::{Storage, StoredSearchHit, VectorSearchHit};
+use findora_storage::{Storage, StoredSearchHit, StructuredHitKind, VectorSearchHit};
 use std::collections::HashMap;
 use std::path::Path;
 use std::time::Instant;
@@ -345,6 +345,7 @@ pub fn execute_hybrid_search(
                     snippet: hit.snippet,
                     match_reason,
                     score,
+                    structured: None,
                 }
             })
             .collect();
@@ -369,7 +370,14 @@ pub fn execute_hybrid_search(
         Vec::new()
     };
 
-    if vec_hits.is_empty() {
+    // 3. Structured symbol, import, and document-section stage
+    let struct_hits = if mode != SearchMode::SemanticOnly && !parsed.terms.is_empty() {
+        storage.search_structured(&parsed.terms, &parsed.filters, bounded_limit)?
+    } else {
+        Vec::new()
+    };
+
+    if vec_hits.is_empty() && struct_hits.is_empty() {
         kw_ranked.truncate(bounded_limit);
         let total_hits = kw_ranked.len();
         return Ok(SearchResponse {
@@ -379,7 +387,7 @@ pub fn execute_hybrid_search(
         });
     }
 
-    // 3. Reciprocal Rank Fusion (RRF) + metadata-aware reranking
+    // 4. Reciprocal Rank Fusion (RRF) + structure & metadata-aware reranking
     let mut fused: HashMap<i64, SearchResult> = HashMap::new();
 
     for (idx, item) in kw_ranked.into_iter().enumerate() {
@@ -395,6 +403,100 @@ pub fn execute_hybrid_search(
         fused.insert(rrf_item.entry_id, rrf_item);
     }
 
+    for (idx, shit) in struct_hits.into_iter().enumerate() {
+        let rank_s = (idx + 1) as f64;
+        let (cat, boost, reason) = match shit.hit_kind {
+            StructuredHitKind::SymbolExact => (
+                MatchCategory::SymbolExact,
+                0.06,
+                format!(
+                    "Exact {} match: {} (L{}–L{})",
+                    shit.info.symbol_kind.as_deref().unwrap_or("symbol"),
+                    shit.info.symbol_name.as_deref().unwrap_or(""),
+                    shit.info.start_line.unwrap_or(1),
+                    shit.info.end_line.unwrap_or(1)
+                ),
+            ),
+            StructuredHitKind::SymbolSignature => (
+                MatchCategory::SymbolSignature,
+                0.035,
+                format!(
+                    "Symbol signature match: {} (L{}–L{})",
+                    shit.info.symbol_name.as_deref().unwrap_or(""),
+                    shit.info.start_line.unwrap_or(1),
+                    shit.info.end_line.unwrap_or(1)
+                ),
+            ),
+            StructuredHitKind::DocumentHeading => {
+                let r = if let Some(page) = shit.info.page_number {
+                    format!(
+                        "Document page {page} heading: {}",
+                        shit.info.section_heading.as_deref().unwrap_or("")
+                    )
+                } else {
+                    format!(
+                        "Document heading match: {}",
+                        shit.info.section_heading.as_deref().unwrap_or("")
+                    )
+                };
+                (MatchCategory::DocumentHeading, 0.03, r)
+            }
+            StructuredHitKind::ImportMatch => (
+                MatchCategory::ImportMatch,
+                0.025,
+                format!(
+                    "Imported/referenced module match: {}",
+                    shit.info.symbol_name.as_deref().unwrap_or("")
+                ),
+            ),
+        };
+        let rrf_s = (1.0 / (RRF_K + rank_s)) + boost;
+
+        if let Some(existing) = fused.get_mut(&shit.entry_id) {
+            existing.score += rrf_s;
+            if existing.structured.is_none() {
+                existing.structured = Some(shit.info);
+            }
+            if !matches!(
+                existing.match_category,
+                MatchCategory::ExactFilename | MatchCategory::FilenamePrefix
+            ) {
+                existing.match_category = cat;
+                existing.match_reason = reason;
+            }
+            if existing.snippet.is_none() && !shit.preview.is_empty() {
+                existing.snippet = Some(truncate_snippet(&shit.preview, 180));
+            }
+        } else {
+            let abs_path =
+                abs_path_from_bytes(&shit.path_bytes, &shit.root_path, &shit.relative_path);
+            fused.insert(
+                shit.entry_id,
+                SearchResult {
+                    entry_id: shit.entry_id,
+                    root_id: shit.root_id,
+                    root_name: shit.root_name,
+                    name: shit.name,
+                    relative_path: shit.relative_path,
+                    absolute_path: abs_path,
+                    extension: shit.extension,
+                    entry_type: shit.entry_type,
+                    size_bytes: shit.size_bytes,
+                    modified_ts: shit.modified_ts,
+                    match_category: cat,
+                    snippet: if shit.preview.is_empty() {
+                        None
+                    } else {
+                        Some(truncate_snippet(&shit.preview, 180))
+                    },
+                    match_reason: reason,
+                    score: rrf_s,
+                    structured: Some(shit.info),
+                },
+            );
+        }
+    }
+
     for (idx, vhit) in vec_hits.into_iter().enumerate() {
         let rank_vec = (idx + 1) as f64;
         let rrf_vec = 1.0 / (RRF_K + rank_vec);
@@ -404,11 +506,13 @@ pub fn execute_hybrid_search(
             existing.score += rrf_vec + sim_bonus;
             if !matches!(
                 existing.match_category,
-                MatchCategory::ExactFilename | MatchCategory::FilenamePrefix
+                MatchCategory::ExactFilename
+                    | MatchCategory::FilenamePrefix
+                    | MatchCategory::SymbolExact
             ) {
                 existing.match_category = MatchCategory::Hybrid;
                 existing.match_reason = format!(
-                    "Combined keyword and semantic match (cosine {:.2})",
+                    "Combined keyword, structure, and semantic match (cosine {:.2})",
                     vhit.cosine_similarity
                 );
             }
@@ -438,6 +542,7 @@ pub fn execute_hybrid_search(
                         vhit.cosine_similarity
                     ),
                     score: rrf_vec + sim_bonus,
+                    structured: None,
                 },
             );
         }

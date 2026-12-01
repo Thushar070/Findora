@@ -103,6 +103,14 @@ function formatCategory(cat: MatchCategory): string {
       return "Filename";
     case "relative_path":
       return "Path";
+    case "symbol_exact":
+      return "Symbol";
+    case "symbol_signature":
+      return "Signature";
+    case "document_heading":
+      return "Heading";
+    case "import_match":
+      return "Import";
     case "full_text":
       return "Keyword";
     case "semantic":
@@ -688,6 +696,15 @@ export function App() {
                         {item.root_name}/{item.relative_path} •{" "}
                         {formatBytes(item.size_bytes)}
                       </div>
+                      {item.structured ? (
+                        <div className="result-structured">
+                          {item.structured.symbol_name
+                            ? `${item.structured.language ?? "code"} • ${item.structured.symbol_kind ?? "symbol"} ${item.structured.symbol_name}${item.structured.start_line ? ` (L${item.structured.start_line}–L${item.structured.end_line ?? item.structured.start_line})` : ""}`
+                            : item.structured.section_heading
+                              ? `${item.structured.page_number ? `Page ${item.structured.page_number} • ` : ""}Section: ${item.structured.section_heading}`
+                              : null}
+                        </div>
+                      ) : null}
                       {item.snippet ? (
                         <div className="result-snippet">
                           {renderHighlightedSnippet(item.snippet)}

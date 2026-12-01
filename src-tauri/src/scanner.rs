@@ -1,6 +1,7 @@
 use findora_common::{ExclusionConfig, ExtractionConfig, RootStatus, ScanProgressEvent};
 use findora_extract::extract_file_text;
 use findora_filesystem::{ExclusionMatcher, discover_root};
+use findora_parse::{PARSER_VERSION, parse_file_structure};
 use findora_storage::Storage;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -224,6 +225,7 @@ fn run_blocking_scan(
 
     if final_status == RootStatus::Completed {
         extract_pending_contents(storage, root_id, stop_flag);
+        parse_pending_structures(storage, root_id, stop_flag);
     }
 
     emit_progress(
@@ -286,6 +288,56 @@ fn extract_pending_contents(storage: &Arc<Mutex<Storage>>, root_id: i64, stop_fl
                 outcome.error.as_deref(),
             ) {
                 eprintln!("[findora] failed storing extraction result: {err}");
+            }
+        }
+    }
+}
+
+fn parse_pending_structures(storage: &Arc<Mutex<Storage>>, root_id: i64, stop_flag: &AtomicBool) {
+    loop {
+        if stop_flag.load(Ordering::Relaxed) {
+            break;
+        }
+
+        let candidates = {
+            let Ok(db) = storage.lock() else {
+                break;
+            };
+            match db.entries_needing_parsing(Some(root_id), PARSER_VERSION, 64) {
+                Ok(c) => c,
+                Err(err) => {
+                    eprintln!("[findora] failed querying parse candidates: {err}");
+                    break;
+                }
+            }
+        };
+
+        if candidates.is_empty() {
+            break;
+        }
+
+        for cand in candidates {
+            if stop_flag.load(Ordering::Relaxed) {
+                break;
+            }
+            let path = Storage::path_from_bytes(&cand.path_bytes);
+            let outcome = parse_file_structure(&path, cand.extension.as_deref());
+
+            let Ok(mut db) = storage.lock() else {
+                return;
+            };
+            if let Err(err) = db.replace_entry_structure(
+                cand.entry_id,
+                cand.root_id,
+                PARSER_VERSION,
+                &cand.source_hash,
+                outcome.status,
+                outcome.error.as_deref(),
+                &outcome.symbols,
+                &outcome.relationships,
+                &outcome.sections,
+            ) {
+                eprintln!("[findora] failed storing structured parse result: {err}");
             }
         }
     }

@@ -303,6 +303,7 @@ body,
 .badge.completed,
 .badge.exact_filename,
 .badge.filename_prefix,
+.badge.symbol_exact,
 .badge.hybrid {
   color: var(--ok);
   border-color: var(--ok);
@@ -310,9 +311,17 @@ body,
 
 .badge.scanning,
 .badge.full_text,
+.badge.symbol_signature,
+.badge.document_heading,
+.badge.import_match,
 .badge.semantic {
   color: var(--accent);
   border-color: var(--accent);
+}
+
+.result-structured {
+  font-size: 0.74rem;
+  color: #a9b8e8;
 }
 
 .badge.paused {

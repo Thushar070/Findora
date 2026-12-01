@@ -73,10 +73,25 @@ export type MatchCategory =
   | "filename_prefix"
   | "filename_substring"
   | "relative_path"
+  | "symbol_exact"
+  | "symbol_signature"
+  | "document_heading"
+  | "import_match"
   | "full_text"
   | "semantic"
   | "hybrid"
   | "metadata_filter";
+
+export interface StructuredMatchInfo {
+  symbol_name: string | null;
+  symbol_kind: string | null;
+  language: string | null;
+  signature: string | null;
+  start_line: number | null;
+  end_line: number | null;
+  section_heading: string | null;
+  page_number: number | null;
+}
 
 export interface SearchResult {
   entry_id: number;
@@ -93,6 +108,7 @@ export interface SearchResult {
   snippet: string | null;
   match_reason: string;
   score: number;
+  structured: StructuredMatchInfo | null;
 }
 
 export interface SearchResponse {
