@@ -302,13 +302,15 @@ body,
 
 .badge.completed,
 .badge.exact_filename,
-.badge.filename_prefix {
+.badge.filename_prefix,
+.badge.hybrid {
   color: var(--ok);
   border-color: var(--ok);
 }
 
 .badge.scanning,
-.badge.full_text {
+.badge.full_text,
+.badge.semantic {
   color: var(--accent);
   border-color: var(--accent);
 }

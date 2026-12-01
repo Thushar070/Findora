@@ -11,6 +11,7 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 ashpd = { version = "0.11", features = ["tokio"] }
 findora-common = { path = "../crates/findora-common" }
+findora-embeddings = { path = "../crates/findora-embeddings" }
 findora-extract = { path = "../crates/findora-extract" }
 findora-filesystem = { path = "../crates/findora-filesystem" }
 findora-search = { path = "../crates/findora-search" }

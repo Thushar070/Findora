@@ -8,3 +8,5 @@ license.workspace = true
 [dependencies]
 findora-common = { path = "../findora-common" }
 rusqlite.workspace = true
+sqlite-vec = "0.1"
+zerocopy = "0.8"

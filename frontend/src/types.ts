@@ -10,11 +10,21 @@ export interface ExclusionConfig {
   excluded_prefixes: string[];
 }
 
+export interface ChunkConfig {
+  chunk_chars: number;
+  overlap_chars: number;
+  min_chunk_chars: number;
+}
+
 export interface LauncherSettings {
   shortcut: string;
   start_hidden: boolean;
   hide_on_blur: boolean;
   exclusions: ExclusionConfig;
+  model_dir: string | null;
+  expected_model_sha256: string | null;
+  embedding_batch_size: number;
+  chunk_config: ChunkConfig;
 }
 
 export type RootStatus =
@@ -56,12 +66,16 @@ export interface SearchFilters {
   modified_after_ts: number | null;
 }
 
+export type SearchMode = "hybrid" | "keyword_only" | "semantic_only";
+
 export type MatchCategory =
   | "exact_filename"
   | "filename_prefix"
   | "filename_substring"
   | "relative_path"
   | "full_text"
+  | "semantic"
+  | "hybrid"
   | "metadata_filter";
 
 export interface SearchResult {
@@ -87,8 +101,38 @@ export interface SearchResponse {
   query_time_ms: number;
 }
 
+export interface ModelStatus {
+  installed: boolean;
+  loaded: boolean;
+  model_id: string;
+  model_version: string;
+  dimensions: number;
+  model_dir: string;
+  verified: boolean;
+  sha256: string | null;
+  license: string;
+  error: string | null;
+}
+
+export interface EmbeddingProgressEvent {
+  status: string;
+  files_processed: number;
+  chunks_embedded: number;
+  errors_count: number;
+  message: string | null;
+}
+
+export interface EmbeddingIndexStats {
+  total_chunks: number;
+  total_vectors: number;
+  embedded_files: number;
+  pending_files: number;
+}
+
 export interface LauncherStatePayload {
   settings: LauncherSettings;
   shortcut_status: ShortcutStatus;
   roots: RootSummary[];
+  model_status: ModelStatus;
+  embedding_stats: EmbeddingIndexStats;
 }

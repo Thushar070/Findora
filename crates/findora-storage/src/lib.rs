@@ -1,11 +1,34 @@
 //! SQLite persistence, schema migrations, FTS5 index, and metadata/full-text queries for Findora.
 
-use findora_common::{EntryType, FindoraError, RootStatus, RootSummary, SearchFilters};
+use findora_common::{
+    DEFAULT_MODEL_DIMS, EmbeddingIndexStats, EntryType, FindoraError, RootStatus, RootSummary,
+    SearchFilters,
+};
 use rusqlite::{Connection, OptionalExtension, params, types::Value};
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::Once;
 use std::time::{SystemTime, UNIX_EPOCH};
+use zerocopy::IntoBytes;
+
+static INIT_SQLITE_VEC: Once = Once::new();
+
+fn ensure_sqlite_vec_registered() {
+    // SAFETY: sqlite3_vec_init is a static C entry point from sqlite-vec registered once
+    // before any Connection is opened.
+    INIT_SQLITE_VEC.call_once(|| unsafe {
+        type AutoExtFn = unsafe extern "C" fn(
+            *mut rusqlite::ffi::sqlite3,
+            *mut *mut std::ffi::c_char,
+            *const rusqlite::ffi::sqlite3_api_routines,
+        ) -> std::ffi::c_int;
+        let func: AutoExtFn =
+            std::mem::transmute::<*const (), AutoExtFn>(sqlite_vec::sqlite3_vec_init as *const ());
+        rusqlite::ffi::sqlite3_auto_extension(Some(func));
+    });
+}
 
 /// Metadata record for a discovered filesystem entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,7 +104,47 @@ pub struct StoredSearchHit {
     pub snippet: Option<String>,
 }
 
-/// SQLite storage wrapper for roots, entries, extracted content, and FTS5.
+/// Candidate file awaiting chunking & embedding generation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmbeddingCandidate {
+    pub entry_id: i64,
+    pub root_id: i64,
+    pub extension: Option<String>,
+    pub extracted_text: String,
+    pub content_hash: String,
+}
+
+/// Chunk record + normalized embedding vector ready for persistence.
+#[derive(Debug, Clone)]
+pub struct ChunkVectorInput {
+    pub chunk_index: usize,
+    pub start_char: usize,
+    pub end_char: usize,
+    pub text_hash: String,
+    pub content_text: String,
+    pub embedding: Vec<f32>,
+}
+
+/// Nearest-neighbor vector hit aggregated per file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VectorSearchHit {
+    pub entry_id: i64,
+    pub root_id: i64,
+    pub root_name: String,
+    pub root_path: String,
+    pub name: String,
+    pub relative_path: String,
+    pub path_bytes: Vec<u8>,
+    pub extension: Option<String>,
+    pub entry_type: EntryType,
+    pub size_bytes: i64,
+    pub modified_ts: Option<i64>,
+    pub chunk_index: usize,
+    pub chunk_text: String,
+    pub cosine_similarity: f64,
+}
+
+/// SQLite storage wrapper for roots, entries, extracted content, FTS5, and vectors.
 pub struct Storage {
     conn: Connection,
 }
@@ -100,6 +163,7 @@ fn map_sqlite_err(err: rusqlite::Error) -> FindoraError {
 impl Storage {
     /// Opens or creates a SQLite database at `path` and applies pending migrations.
     pub fn open(path: &Path) -> Result<Self, FindoraError> {
+        ensure_sqlite_vec_registered();
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -116,6 +180,7 @@ impl Storage {
 
     /// Opens an in-memory SQLite database (for testing) and applies migrations.
     pub fn open_in_memory() -> Result<Self, FindoraError> {
+        ensure_sqlite_vec_registered();
         let conn = Connection::open_in_memory().map_err(map_sqlite_err)?;
         Self::init_conn(conn)
     }
@@ -254,6 +319,56 @@ impl Storage {
             tx.execute(
                 "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
                 params![2i64, "fts5_content_and_extraction_state", now_unix_secs()],
+            )
+            .map_err(map_sqlite_err)?;
+            tx.commit().map_err(map_sqlite_err)?;
+        }
+
+        if current < 3 {
+            let tx = self.conn.transaction().map_err(map_sqlite_err)?;
+            tx.execute_batch(
+                "CREATE TABLE chunks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    entry_id INTEGER NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
+                    root_id INTEGER NOT NULL REFERENCES roots(id) ON DELETE CASCADE,
+                    chunk_index INTEGER NOT NULL,
+                    start_char INTEGER NOT NULL,
+                    end_char INTEGER NOT NULL,
+                    text_hash TEXT NOT NULL,
+                    content_text TEXT NOT NULL,
+                    model_id TEXT NOT NULL,
+                    dimensions INTEGER NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    UNIQUE(entry_id, chunk_index)
+                );
+
+                CREATE INDEX idx_chunks_entry ON chunks(entry_id);
+                CREATE INDEX idx_chunks_root ON chunks(root_id);
+
+                CREATE TABLE entry_embedding_state (
+                    entry_id INTEGER PRIMARY KEY REFERENCES entries(id) ON DELETE CASCADE,
+                    root_id INTEGER NOT NULL REFERENCES roots(id) ON DELETE CASCADE,
+                    content_hash TEXT NOT NULL,
+                    model_id TEXT NOT NULL,
+                    dimensions INTEGER NOT NULL,
+                    embedded_at INTEGER NOT NULL
+                );
+
+                CREATE INDEX idx_emb_state_root ON entry_embedding_state(root_id);
+
+                CREATE VIRTUAL TABLE vec_chunks USING vec0(
+                    embedding float[384] distance_metric=cosine
+                );
+
+                CREATE TRIGGER trg_chunks_vec_delete AFTER DELETE ON chunks BEGIN
+                    DELETE FROM vec_chunks WHERE rowid = OLD.id;
+                END;",
+            )
+            .map_err(map_sqlite_err)?;
+
+            tx.execute(
+                "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
+                params![3i64, "chunks_and_sqlite_vec", now_unix_secs()],
             )
             .map_err(map_sqlite_err)?;
             tx.commit().map_err(map_sqlite_err)?;
@@ -883,6 +998,322 @@ impl Storage {
             )
             .map_err(map_sqlite_err)
     }
+
+    /// Returns extracted files that need chunking & embedding for `(model_id, dimensions)`.
+    pub fn entries_needing_embedding(
+        &self,
+        root_id: Option<i64>,
+        model_id: &str,
+        dimensions: usize,
+        limit: usize,
+    ) -> Result<Vec<EmbeddingCandidate>, FindoraError> {
+        let mut sql = String::from(
+            "SELECT e.id, e.root_id, e.extension, c.extracted_text, c.source_size, COALESCE(c.source_modified_ts, 0)
+             FROM entry_contents c
+             JOIN entries e ON e.id = c.entry_id
+             JOIN roots r ON r.id = e.root_id
+             LEFT JOIN entry_embedding_state s ON s.entry_id = e.id
+             WHERE c.status = 'ok'
+               AND c.extracted_text IS NOT NULL
+               AND LENGTH(TRIM(c.extracted_text)) > 0
+               AND r.paused = 0",
+        );
+        let mut bind_vals: Vec<Value> = Vec::new();
+        if let Some(rid) = root_id {
+            sql.push_str(" AND e.root_id = ?");
+            bind_vals.push(Value::Integer(rid));
+        }
+        sql.push_str(
+            " AND (
+                s.entry_id IS NULL
+                OR s.model_id != ?
+                OR s.dimensions != ?
+                OR s.content_hash != (CAST(c.source_size AS TEXT) || ':' || COALESCE(CAST(c.source_modified_ts AS TEXT), '0') || ':' || CAST(LENGTH(c.extracted_text) AS TEXT))
+            )
+            ORDER BY e.id ASC
+            LIMIT ?",
+        );
+        bind_vals.push(Value::Text(model_id.to_string()));
+        bind_vals.push(Value::Integer(dimensions as i64));
+        bind_vals.push(Value::Integer(limit as i64));
+
+        let mut stmt = self.conn.prepare(&sql).map_err(map_sqlite_err)?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(bind_vals), |r| {
+                let sz: i64 = r.get(4)?;
+                let mt: i64 = r.get(5)?;
+                let txt: String = r.get(3)?;
+                let content_hash = format!("{sz}:{mt}:{}", txt.len());
+                Ok(EmbeddingCandidate {
+                    entry_id: r.get(0)?,
+                    root_id: r.get(1)?,
+                    extension: r.get(2)?,
+                    extracted_text: txt,
+                    content_hash,
+                })
+            })
+            .map_err(map_sqlite_err)?;
+
+        rows.collect::<Result<Vec<_>, _>>().map_err(map_sqlite_err)
+    }
+
+    /// Transactionally replaces all chunks and vectors for `entry_id`.
+    /// Returns `Ok(false)` if `entry_id` or `root_id` was removed concurrently.
+    pub fn replace_entry_chunks_and_vectors(
+        &mut self,
+        entry_id: i64,
+        root_id: i64,
+        content_hash: &str,
+        model_id: &str,
+        dimensions: usize,
+        chunks: &[ChunkVectorInput],
+    ) -> Result<bool, FindoraError> {
+        if dimensions != DEFAULT_MODEL_DIMS {
+            return Err(FindoraError::ModelUnavailable(format!(
+                "vector dimension mismatch: expected {DEFAULT_MODEL_DIMS}, got {dimensions}"
+            )));
+        }
+        for c in chunks {
+            if c.embedding.len() != dimensions {
+                return Err(FindoraError::ModelUnavailable(format!(
+                    "chunk {} vector length {} != expected {}",
+                    c.chunk_index,
+                    c.embedding.len(),
+                    dimensions
+                )));
+            }
+        }
+
+        let tx = self.conn.transaction().map_err(map_sqlite_err)?;
+        let exists: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM entries WHERE id = ?1 AND root_id = ?2",
+                params![entry_id, root_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(map_sqlite_err)?;
+        if exists.is_none() {
+            return Ok(false);
+        }
+
+        // Deleting from `chunks` automatically deletes from `vec_chunks` via `trg_chunks_vec_delete`.
+        tx.execute("DELETE FROM chunks WHERE entry_id = ?1", params![entry_id])
+            .map_err(map_sqlite_err)?;
+
+        let now = now_unix_secs();
+        {
+            let mut stmt_chunk = tx
+                .prepare_cached(
+                    "INSERT INTO chunks (
+                        entry_id, root_id, chunk_index, start_char, end_char,
+                        text_hash, content_text, model_id, dimensions, created_at
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                )
+                .map_err(map_sqlite_err)?;
+            let mut stmt_vec = tx
+                .prepare_cached("INSERT INTO vec_chunks (rowid, embedding) VALUES (?1, ?2)")
+                .map_err(map_sqlite_err)?;
+
+            for chunk in chunks {
+                stmt_chunk
+                    .execute(params![
+                        entry_id,
+                        root_id,
+                        chunk.chunk_index as i64,
+                        chunk.start_char as i64,
+                        chunk.end_char as i64,
+                        chunk.text_hash,
+                        chunk.content_text,
+                        model_id,
+                        dimensions as i64,
+                        now,
+                    ])
+                    .map_err(map_sqlite_err)?;
+                let chunk_id = tx.last_insert_rowid();
+                stmt_vec
+                    .execute(params![chunk_id, chunk.embedding.as_slice().as_bytes()])
+                    .map_err(map_sqlite_err)?;
+            }
+        }
+
+        tx.execute(
+            "INSERT INTO entry_embedding_state (
+                entry_id, root_id, content_hash, model_id, dimensions, embedded_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            ON CONFLICT(entry_id) DO UPDATE SET
+                content_hash = excluded.content_hash,
+                model_id = excluded.model_id,
+                dimensions = excluded.dimensions,
+                embedded_at = excluded.embedded_at",
+            params![
+                entry_id,
+                root_id,
+                content_hash,
+                model_id,
+                dimensions as i64,
+                now,
+            ],
+        )
+        .map_err(map_sqlite_err)?;
+
+        tx.commit().map_err(map_sqlite_err)?;
+        Ok(true)
+    }
+
+    /// Performs nearest-neighbor vector search in `sqlite-vec`, applying metadata filters
+    /// and aggregating to the highest-similarity chunk per file.
+    pub fn search_vector_knn(
+        &self,
+        query_vec: &[f32],
+        filters: &SearchFilters,
+        model_id: &str,
+        limit: usize,
+    ) -> Result<Vec<VectorSearchHit>, FindoraError> {
+        if query_vec.len() != DEFAULT_MODEL_DIMS {
+            return Err(FindoraError::ModelUnavailable(format!(
+                "query vector dimension mismatch: expected {DEFAULT_MODEL_DIMS}, got {}",
+                query_vec.len()
+            )));
+        }
+
+        let k = (limit.saturating_mul(6)).clamp(50, 500) as i64;
+        let mut sql = String::from(
+            "WITH knn AS (
+                SELECT rowid AS chunk_id, distance
+                FROM vec_chunks
+                WHERE embedding MATCH ? AND k = ?
+            )
+            SELECT e.id, e.root_id, r.display_name, r.path, e.name, e.relative_path, e.path_bytes,
+                   e.extension, e.entry_type, e.size_bytes, e.modified_ts,
+                   c.chunk_index, c.content_text, knn.distance
+            FROM knn
+            JOIN chunks c ON c.id = knn.chunk_id
+            JOIN entries e ON e.id = c.entry_id
+            JOIN roots r ON r.id = e.root_id
+            WHERE c.model_id = ?",
+        );
+        let mut bind_vals: Vec<Value> = vec![
+            Value::Blob(query_vec.as_bytes().to_vec()),
+            Value::Integer(k),
+            Value::Text(model_id.to_string()),
+        ];
+        append_filter_clauses(&mut sql, &mut bind_vals, filters);
+        sql.push_str(" ORDER BY knn.distance ASC");
+
+        let mut stmt = self.conn.prepare(&sql).map_err(map_sqlite_err)?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(bind_vals), |row| {
+                let et_str: String = row.get(8)?;
+                let distance: f64 = row.get(13)?;
+                let cosine = (1.0 - distance).clamp(-1.0, 1.0);
+                Ok(VectorSearchHit {
+                    entry_id: row.get(0)?,
+                    root_id: row.get(1)?,
+                    root_name: row.get(2)?,
+                    root_path: row.get(3)?,
+                    name: row.get(4)?,
+                    relative_path: row.get(5)?,
+                    path_bytes: row.get(6)?,
+                    extension: row.get(7)?,
+                    entry_type: EntryType::from_db(&et_str),
+                    size_bytes: row.get(9)?,
+                    modified_ts: row.get(10)?,
+                    chunk_index: row.get::<_, i64>(11)? as usize,
+                    chunk_text: row.get(12)?,
+                    cosine_similarity: cosine,
+                })
+            })
+            .map_err(map_sqlite_err)?;
+
+        let mut best_by_entry: HashMap<i64, VectorSearchHit> = HashMap::new();
+        for row_res in rows {
+            let hit = row_res.map_err(map_sqlite_err)?;
+            best_by_entry
+                .entry(hit.entry_id)
+                .and_modify(|existing| {
+                    if hit.cosine_similarity > existing.cosine_similarity {
+                        *existing = hit.clone();
+                    }
+                })
+                .or_insert(hit);
+        }
+
+        let mut deduped: Vec<VectorSearchHit> = best_by_entry.into_values().collect();
+        deduped.sort_by(|a, b| {
+            b.cosine_similarity
+                .partial_cmp(&a.cosine_similarity)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.entry_id.cmp(&b.entry_id))
+        });
+        deduped.truncate(limit);
+        Ok(deduped)
+    }
+
+    /// Returns aggregate counts of chunks, vectors, embedded files, and pending files.
+    pub fn embedding_index_stats(
+        &self,
+        model_id: &str,
+        dimensions: usize,
+    ) -> Result<EmbeddingIndexStats, FindoraError> {
+        let total_chunks: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM chunks", [], |r| r.get(0))
+            .map_err(map_sqlite_err)?;
+        let total_vectors: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM vec_chunks", [], |r| r.get(0))
+            .map_err(map_sqlite_err)?;
+        let embedded_files: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM entry_embedding_state WHERE model_id = ?1 AND dimensions = ?2",
+                params![model_id, dimensions as i64],
+                |r| r.get(0),
+            )
+            .map_err(map_sqlite_err)?;
+        let pending_files: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*)
+                 FROM entry_contents c
+                 JOIN entries e ON e.id = c.entry_id
+                 JOIN roots r ON r.id = e.root_id
+                 LEFT JOIN entry_embedding_state s ON s.entry_id = e.id
+                 WHERE c.status = 'ok'
+                   AND c.extracted_text IS NOT NULL
+                   AND LENGTH(TRIM(c.extracted_text)) > 0
+                   AND r.paused = 0
+                   AND (
+                       s.entry_id IS NULL
+                       OR s.model_id != ?1
+                       OR s.dimensions != ?2
+                       OR s.content_hash != (CAST(c.source_size AS TEXT) || ':' || COALESCE(CAST(c.source_modified_ts AS TEXT), '0') || ':' || CAST(LENGTH(c.extracted_text) AS TEXT))
+                   )",
+                params![model_id, dimensions as i64],
+                |r| r.get(0),
+            )
+            .map_err(map_sqlite_err)?;
+
+        Ok(EmbeddingIndexStats {
+            total_chunks,
+            total_vectors,
+            embedded_files,
+            pending_files,
+        })
+    }
+
+    /// Clears all persisted chunks, vectors, and embedding state for clean reindexing.
+    pub fn clear_embeddings(&mut self) -> Result<(), FindoraError> {
+        let tx = self.conn.transaction().map_err(map_sqlite_err)?;
+        tx.execute_batch(
+            "DELETE FROM chunks;
+             DELETE FROM entry_embedding_state;",
+        )
+        .map_err(map_sqlite_err)?;
+        tx.commit().map_err(map_sqlite_err)?;
+        Ok(())
+    }
 }
 
 fn escape_like(input: &str) -> String {
@@ -959,7 +1390,7 @@ mod tests {
 
         let root_id = {
             let mut db = Storage::open(&db_path).expect("open db");
-            assert_eq!(db.schema_version().expect("version"), 2);
+            assert_eq!(db.schema_version().expect("version"), 3);
 
             let root = db
                 .add_root("/tmp/project_a", b"/tmp/project_a", "project_a")
@@ -1093,5 +1524,105 @@ mod tests {
             .expect("f2");
 
         assert_eq!(db.count_entries_for_root(r1.id).expect("still 1"), 1);
+    }
+
+    #[test]
+    fn vector_chunks_knn_persistence_and_cascade_cleanup() {
+        let dir = std::env::temp_dir().join("findora_storage_vec_v3_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let db_path = dir.join("vec.db");
+
+        let mut v1 = vec![0.0f32; DEFAULT_MODEL_DIMS];
+        v1[0] = 1.0;
+        let mut v2 = vec![0.0f32; DEFAULT_MODEL_DIMS];
+        v2[1] = 1.0;
+
+        let (r1_id, r2_id) = {
+            let mut db = Storage::open(&db_path).expect("open db");
+            let r1 = db.add_root("/tmp/r1", b"/tmp/r1", "r1").expect("r1");
+            let r2 = db.add_root("/tmp/r2", b"/tmp/r2", "r2").expect("r2");
+
+            for (r_id, name, vec) in [(r1.id, "alpha.md", &v1), (r2.id, "beta.md", &v2)] {
+                let h = db.begin_scan(r_id).expect("scan");
+                db.upsert_entries_batch(
+                    r_id,
+                    h.scan_gen,
+                    &[sample_entry(name, name, EntryType::File)],
+                )
+                .expect("upsert");
+                db.finish_scan(r_id, h, RootStatus::Completed, 1, 0, 0, None)
+                    .expect("finish");
+                let cands = db.entries_needing_extraction(r_id, 5).expect("cands");
+                db.store_extraction_result(
+                    cands[0].entry_id,
+                    r_id,
+                    ExtractionStatus::Ok,
+                    Some("sample chunk text"),
+                    128,
+                    Some(1_700_000_000),
+                    None,
+                )
+                .expect("store");
+                let emb_cands = db
+                    .entries_needing_embedding(Some(r_id), "bge-small", DEFAULT_MODEL_DIMS, 5)
+                    .expect("emb cands");
+                assert_eq!(emb_cands.len(), 1);
+                db.replace_entry_chunks_and_vectors(
+                    emb_cands[0].entry_id,
+                    r_id,
+                    &emb_cands[0].content_hash,
+                    "bge-small",
+                    DEFAULT_MODEL_DIMS,
+                    &[ChunkVectorInput {
+                        chunk_index: 0,
+                        start_char: 0,
+                        end_char: 17,
+                        text_hash: "h0".to_string(),
+                        content_text: "sample chunk text".to_string(),
+                        embedding: vec.clone(),
+                    }],
+                )
+                .expect("insert vec");
+            }
+
+            // Dimension mismatch must be rejected
+            assert!(
+                db.search_vector_knn(&[1.0, 2.0], &SearchFilters::default(), "bge-small", 5)
+                    .is_err()
+            );
+
+            (r1.id, r2.id)
+        };
+
+        // Reopen database and query KNN
+        let mut db2 = Storage::open(&db_path).expect("reopen");
+        let stats = db2
+            .embedding_index_stats("bge-small", DEFAULT_MODEL_DIMS)
+            .expect("stats");
+        assert_eq!(stats.total_chunks, 2);
+        assert_eq!(stats.total_vectors, 2);
+        assert_eq!(stats.pending_files, 0);
+
+        let hits = db2
+            .search_vector_knn(&v1, &SearchFilters::default(), "bge-small", 5)
+            .expect("knn");
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].name, "alpha.md");
+        assert!(hits[0].cosine_similarity > 0.99);
+
+        // Removing r1 must cascade-delete its chunk and vector while keeping r2
+        db2.remove_root(r1_id).expect("remove r1");
+        let stats_after = db2
+            .embedding_index_stats("bge-small", DEFAULT_MODEL_DIMS)
+            .expect("stats after");
+        assert_eq!(stats_after.total_chunks, 1);
+        assert_eq!(stats_after.total_vectors, 1);
+        let hits_after = db2
+            .search_vector_knn(&v1, &SearchFilters::default(), "bge-small", 5)
+            .expect("knn after");
+        assert_eq!(hits_after.len(), 1);
+        assert_eq!(hits_after[0].root_id, r2_id);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

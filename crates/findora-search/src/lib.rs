@@ -1,9 +1,9 @@
 //! Query parsing, metadata + FTS5 execution, and deterministic ranking for Findora.
 
 use findora_common::{
-    EntryType, FindoraError, MatchCategory, SearchFilters, SearchResponse, SearchResult,
+    EntryType, FindoraError, MatchCategory, SearchFilters, SearchMode, SearchResponse, SearchResult,
 };
-use findora_storage::{Storage, StoredSearchHit};
+use findora_storage::{Storage, StoredSearchHit, VectorSearchHit};
 use std::collections::HashMap;
 use std::path::Path;
 use std::time::Instant;
@@ -250,6 +250,55 @@ pub fn execute_search(
     filters: &SearchFilters,
     limit: usize,
 ) -> Result<SearchResponse, FindoraError> {
+    execute_hybrid_search(
+        storage,
+        raw_query,
+        None,
+        "",
+        filters,
+        SearchMode::KeywordOnly,
+        limit,
+    )
+}
+
+fn truncate_snippet(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let end = trimmed
+        .char_indices()
+        .nth(max_chars)
+        .map(|(i, _)| i)
+        .unwrap_or(trimmed.len());
+    format!("{}…", trimmed[..end].trim_end())
+}
+
+fn abs_path_from_bytes(path_bytes: &[u8], root_path: &str, rel_path: &str) -> String {
+    let p = Storage::path_from_bytes(path_bytes);
+    if p.is_absolute() {
+        p.to_string_lossy().into_owned()
+    } else {
+        Path::new(root_path)
+            .join(rel_path)
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
+/// Executes hybrid retrieval combining Phase 3 metadata/FTS5 with `sqlite-vec` cosine KNN
+/// using Reciprocal Rank Fusion (RRF, k=60) and metadata-aware filename boosts.
+pub fn execute_hybrid_search(
+    storage: &Storage,
+    raw_query: &str,
+    query_vec: Option<&[f32]>,
+    model_id: &str,
+    filters: &SearchFilters,
+    mode: SearchMode,
+    limit: usize,
+) -> Result<SearchResponse, FindoraError> {
+    const RRF_K: f64 = 60.0;
+
     let t0 = Instant::now();
     let bounded_limit = limit.clamp(1, 200);
     let parsed = parse_query(raw_query, filters);
@@ -262,54 +311,139 @@ pub fn execute_search(
         });
     }
 
-    let mut merged: HashMap<i64, StoredSearchHit> = HashMap::new();
+    // 1. Keyword + Metadata stage
+    let mut kw_ranked: Vec<SearchResult> = Vec::new();
+    if mode != SearchMode::SemanticOnly {
+        let mut merged: HashMap<i64, StoredSearchHit> = HashMap::new();
+        if let Some(fts_expr) = build_fts_expression(&parsed) {
+            for hit in storage.search_fts(&fts_expr, &parsed.filters, bounded_limit)? {
+                merged.insert(hit.entry_id, hit);
+            }
+        }
+        for hit in storage.search_metadata(&parsed.terms, &parsed.filters, bounded_limit)? {
+            merged.entry(hit.entry_id).or_insert(hit);
+        }
 
-    if let Some(fts_expr) = build_fts_expression(&parsed) {
-        let fts_hits = storage.search_fts(&fts_expr, &parsed.filters, bounded_limit)?;
-        for hit in fts_hits {
-            merged.insert(hit.entry_id, hit);
+        kw_ranked = merged
+            .into_values()
+            .map(|hit| {
+                let (match_category, match_reason, score) = classify_and_score(&hit, &parsed);
+                let abs_path =
+                    abs_path_from_bytes(&hit.path_bytes, &hit.root_path, &hit.relative_path);
+                SearchResult {
+                    entry_id: hit.entry_id,
+                    root_id: hit.root_id,
+                    root_name: hit.root_name,
+                    name: hit.name,
+                    relative_path: hit.relative_path,
+                    absolute_path: abs_path,
+                    extension: hit.extension,
+                    entry_type: hit.entry_type,
+                    size_bytes: hit.size_bytes,
+                    modified_ts: hit.modified_ts,
+                    match_category,
+                    snippet: hit.snippet,
+                    match_reason,
+                    score,
+                }
+            })
+            .collect();
+
+        kw_ranked.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.modified_ts.cmp(&a.modified_ts))
+                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.entry_id.cmp(&b.entry_id))
+        });
+    }
+
+    // 2. Vector KNN stage (only when query_vec is provided and mode != KeywordOnly)
+    let vec_hits: Vec<VectorSearchHit> = if mode != SearchMode::KeywordOnly
+        && !parsed.terms.is_empty()
+        && let Some(qvec) = query_vec
+    {
+        storage.search_vector_knn(qvec, &parsed.filters, model_id, bounded_limit)?
+    } else {
+        Vec::new()
+    };
+
+    if vec_hits.is_empty() {
+        kw_ranked.truncate(bounded_limit);
+        let total_hits = kw_ranked.len();
+        return Ok(SearchResponse {
+            results: kw_ranked,
+            total_hits,
+            query_time_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        });
+    }
+
+    // 3. Reciprocal Rank Fusion (RRF) + metadata-aware reranking
+    let mut fused: HashMap<i64, SearchResult> = HashMap::new();
+
+    for (idx, item) in kw_ranked.into_iter().enumerate() {
+        let rank_kw = (idx + 1) as f64;
+        let exact_boost = match item.match_category {
+            MatchCategory::ExactFilename => 0.05,
+            MatchCategory::FilenamePrefix => 0.025,
+            MatchCategory::FilenameSubstring => 0.01,
+            _ => 0.0,
+        };
+        let mut rrf_item = item;
+        rrf_item.score = (1.0 / (RRF_K + rank_kw)) + exact_boost;
+        fused.insert(rrf_item.entry_id, rrf_item);
+    }
+
+    for (idx, vhit) in vec_hits.into_iter().enumerate() {
+        let rank_vec = (idx + 1) as f64;
+        let rrf_vec = 1.0 / (RRF_K + rank_vec);
+        let sim_bonus = vhit.cosine_similarity.max(0.0) * 0.01;
+
+        if let Some(existing) = fused.get_mut(&vhit.entry_id) {
+            existing.score += rrf_vec + sim_bonus;
+            if !matches!(
+                existing.match_category,
+                MatchCategory::ExactFilename | MatchCategory::FilenamePrefix
+            ) {
+                existing.match_category = MatchCategory::Hybrid;
+                existing.match_reason = format!(
+                    "Combined keyword and semantic match (cosine {:.2})",
+                    vhit.cosine_similarity
+                );
+            }
+            if existing.snippet.is_none() {
+                existing.snippet = Some(truncate_snippet(&vhit.chunk_text, 180));
+            }
+        } else {
+            let abs_path =
+                abs_path_from_bytes(&vhit.path_bytes, &vhit.root_path, &vhit.relative_path);
+            fused.insert(
+                vhit.entry_id,
+                SearchResult {
+                    entry_id: vhit.entry_id,
+                    root_id: vhit.root_id,
+                    root_name: vhit.root_name,
+                    name: vhit.name,
+                    relative_path: vhit.relative_path,
+                    absolute_path: abs_path,
+                    extension: vhit.extension,
+                    entry_type: vhit.entry_type,
+                    size_bytes: vhit.size_bytes,
+                    modified_ts: vhit.modified_ts,
+                    match_category: MatchCategory::Semantic,
+                    snippet: Some(truncate_snippet(&vhit.chunk_text, 180)),
+                    match_reason: format!(
+                        "Semantic similarity (cosine {:.2})",
+                        vhit.cosine_similarity
+                    ),
+                    score: rrf_vec + sim_bonus,
+                },
+            );
         }
     }
 
-    let meta_hits = storage.search_metadata(&parsed.terms, &parsed.filters, bounded_limit)?;
-    for hit in meta_hits {
-        merged.entry(hit.entry_id).or_insert(hit);
-    }
-
-    let mut results: Vec<SearchResult> = merged
-        .into_values()
-        .map(|hit| {
-            let (match_category, match_reason, score) = classify_and_score(&hit, &parsed);
-            let abs_path = if Path::new(&hit.path_bytes_str_or_fallback()).is_absolute() {
-                Storage::path_from_bytes(&hit.path_bytes)
-                    .to_string_lossy()
-                    .into_owned()
-            } else {
-                Path::new(&hit.root_path)
-                    .join(&hit.relative_path)
-                    .to_string_lossy()
-                    .into_owned()
-            };
-
-            SearchResult {
-                entry_id: hit.entry_id,
-                root_id: hit.root_id,
-                root_name: hit.root_name,
-                name: hit.name,
-                relative_path: hit.relative_path,
-                absolute_path: abs_path,
-                extension: hit.extension,
-                entry_type: hit.entry_type,
-                size_bytes: hit.size_bytes,
-                modified_ts: hit.modified_ts,
-                match_category,
-                snippet: hit.snippet,
-                match_reason,
-                score,
-            }
-        })
-        .collect();
-
+    let mut results: Vec<SearchResult> = fused.into_values().collect();
     results.sort_by(|a, b| {
         b.score
             .partial_cmp(&a.score)
@@ -326,18 +460,6 @@ pub fn execute_search(
         total_hits,
         query_time_ms: t0.elapsed().as_secs_f64() * 1000.0,
     })
-}
-
-trait PathBytesExt {
-    fn path_bytes_str_or_fallback(&self) -> String;
-}
-
-impl PathBytesExt for StoredSearchHit {
-    fn path_bytes_str_or_fallback(&self) -> String {
-        Storage::path_from_bytes(&self.path_bytes)
-            .to_string_lossy()
-            .into_owned()
-    }
 }
 
 #[cfg(test)]
@@ -446,5 +568,97 @@ mod tests {
         .expect("pdfs");
         assert_eq!(pdfs.results.len(), 1);
         assert_eq!(pdfs.results[0].name, "syllabus.pdf");
+    }
+
+    #[test]
+    fn hybrid_rrf_fuses_keyword_and_semantic_and_falls_back_when_model_absent() {
+        use findora_common::DEFAULT_MODEL_DIMS;
+        use findora_storage::ChunkVectorInput;
+
+        let mut db = Storage::open_in_memory().expect("open");
+        let root = db
+            .add_root("/tmp/root", b"/tmp/root", "root")
+            .expect("root");
+        let h = db.begin_scan(root.id).expect("begin");
+        db.upsert_entries_batch(
+            root.id,
+            h.scan_gen,
+            &[
+                entry("rice_pos.md", "rice_pos.md", 200, 1000),
+                entry("login.ts", "login.ts", 200, 2000),
+            ],
+        )
+        .expect("upsert");
+        db.finish_scan(root.id, h, RootStatus::Completed, 2, 0, 0, None)
+            .expect("finish");
+
+        let cands = db.entries_needing_extraction(root.id, 10).expect("cands");
+        let mut q_vec = vec![0.0f32; DEFAULT_MODEL_DIMS];
+        q_vec[0] = 1.0;
+        let mut other_vec = vec![0.0f32; DEFAULT_MODEL_DIMS];
+        other_vec[1] = 1.0;
+
+        for c in cands {
+            let (txt, vec) = if c.name == "rice_pos.md" {
+                ("Client invoice and grain merchant billing ledger", &q_vec)
+            } else {
+                ("Supabase user sign-in flow", &other_vec)
+            };
+            db.store_extraction_result(
+                c.entry_id,
+                root.id,
+                ExtractionStatus::Ok,
+                Some(txt),
+                c.size_bytes,
+                c.modified_ts,
+                None,
+            )
+            .expect("store");
+            db.replace_entry_chunks_and_vectors(
+                c.entry_id,
+                root.id,
+                "h1",
+                "bge-small",
+                DEFAULT_MODEL_DIMS,
+                &[ChunkVectorInput {
+                    chunk_index: 0,
+                    start_char: 0,
+                    end_char: txt.len(),
+                    text_hash: "th".to_string(),
+                    content_text: txt.to_string(),
+                    embedding: vec.clone(),
+                }],
+            )
+            .expect("vec");
+        }
+
+        // Semantic query with zero keyword overlap ("freelance rice shop")
+        let sem = execute_hybrid_search(
+            &db,
+            "freelance rice shop",
+            Some(&q_vec),
+            "bge-small",
+            &SearchFilters::default(),
+            SearchMode::Hybrid,
+            10,
+        )
+        .expect("hybrid");
+        assert!(!sem.results.is_empty());
+        assert_eq!(sem.results[0].name, "rice_pos.md");
+        assert_eq!(sem.results[0].match_category, MatchCategory::Semantic);
+
+        // Fallback when model is unavailable (query_vec = None)
+        let fallback = execute_hybrid_search(
+            &db,
+            "Supabase",
+            None,
+            "bge-small",
+            &SearchFilters::default(),
+            SearchMode::Hybrid,
+            10,
+        )
+        .expect("fallback");
+        assert_eq!(fallback.results.len(), 1);
+        assert_eq!(fallback.results[0].name, "login.ts");
     }
 }

@@ -1,14 +1,25 @@
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Fragment,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type {
+  EmbeddingIndexStats,
+  EmbeddingProgressEvent,
   EntryType,
   LauncherSettings,
   LauncherStatePayload,
   MatchCategory,
+  ModelStatus,
   RootSummary,
   ScanProgressEvent,
   SearchFilters,
+  SearchMode,
   SearchResponse,
   SearchResult,
   ShortcutStatus,
@@ -35,6 +46,15 @@ const DEFAULT_SETTINGS: LauncherSettings = {
     excluded_files: [".env", "id_rsa", "id_ed25519", "credentials.json"],
     excluded_extensions: ["pem", "key", "p12", "pfx"],
     excluded_prefixes: [".env."],
+  },
+  model_dir: null,
+  expected_model_sha256:
+    "828e1496d7fabb79cfa4dcd84fa38625c0d3d21da474a00f08db0f559940cf35",
+  embedding_batch_size: 16,
+  chunk_config: {
+    chunk_chars: 800,
+    overlap_chars: 160,
+    min_chunk_chars: 40,
   },
 };
 
@@ -84,7 +104,11 @@ function formatCategory(cat: MatchCategory): string {
     case "relative_path":
       return "Path";
     case "full_text":
-      return "Content";
+      return "Keyword";
+    case "semantic":
+      return "Semantic";
+    case "hybrid":
+      return "Hybrid";
     case "metadata_filter":
       return "Filter";
   }
@@ -104,6 +128,7 @@ export function App() {
   const inputRef = useRef<HTMLInputElement>(null);
   const [query, setQuery] = useState("");
   const [filters, setFilters] = useState<SearchFilters>(EMPTY_FILTERS);
+  const [searchMode, setSearchMode] = useState<SearchMode>("hybrid");
   const [extInput, setExtInput] = useState("");
   const [view, setView] = useState<ViewMode>("launcher");
   const [selectedIndex, setSelectedIndex] = useState(0);
@@ -124,6 +149,15 @@ export function App() {
   const [shortcutStatus, setShortcutStatus] = useState<ShortcutStatus>({
     kind: "registering",
   });
+  const [modelStatus, setModelStatus] = useState<ModelStatus | null>(null);
+  const [embStats, setEmbStats] = useState<EmbeddingIndexStats>({
+    total_chunks: 0,
+    total_vectors: 0,
+    embedded_files: 0,
+    pending_files: 0,
+  });
+  const [embProgress, setEmbProgress] =
+    useState<EmbeddingProgressEvent | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
 
   const hasActiveSearch =
@@ -145,6 +179,12 @@ export function App() {
   const refreshRoots = useCallback(() => {
     void invoke<RootSummary[]>("list_roots")
       .then((list) => setRoots(list))
+      .catch(() => {});
+  }, []);
+
+  const refreshEmbStats = useCallback(() => {
+    void invoke<EmbeddingIndexStats>("get_embedding_stats")
+      .then((s) => setEmbStats(s))
       .catch(() => {});
   }, []);
 
@@ -229,10 +269,11 @@ export function App() {
       },
       {
         id: "settings",
-        label: "Launcher Settings & Exclusions",
+        label: "Settings, Local Model & Semantic Index",
         hint: "Ctrl+,",
         run: () => {
           setDraftSettings(settings);
+          refreshEmbStats();
           setView("settings");
         },
       },
@@ -249,7 +290,7 @@ export function App() {
         run: hideLauncher,
       },
     ],
-    [hideLauncher, retryShortcut, roots.length, settings]
+    [hideLauncher, refreshEmbStats, retryShortcut, roots.length, settings]
   );
 
   useEffect(() => {
@@ -261,6 +302,8 @@ export function App() {
         setDraftSettings(payload.settings);
         setShortcutStatus(payload.shortcut_status);
         setRoots(payload.roots);
+        setModelStatus(payload.model_status);
+        setEmbStats(payload.embedding_stats);
       })
       .catch(() => {});
 
@@ -270,6 +313,8 @@ export function App() {
     let unlistenActivated: (() => void) | undefined;
     let unlistenStatus: (() => void) | undefined;
     let unlistenProgress: (() => void) | undefined;
+    let unlistenModel: (() => void) | undefined;
+    let unlistenEmb: (() => void) | undefined;
 
     void listen<string>("shortcut-activated", () => {
       setView("launcher");
@@ -285,6 +330,30 @@ export function App() {
     })
       .then((fn) => {
         unlistenStatus = fn;
+      })
+      .catch(() => {});
+
+    void listen<ModelStatus>("model-status", (event) => {
+      setModelStatus(event.payload);
+    })
+      .then((fn) => {
+        unlistenModel = fn;
+      })
+      .catch(() => {});
+
+    void listen<EmbeddingProgressEvent>("embedding-progress", (event) => {
+      setEmbProgress(event.payload);
+      if (
+        event.payload.status === "completed" ||
+        event.payload.status === "paused" ||
+        event.payload.status === "cancelled" ||
+        event.payload.status === "failed"
+      ) {
+        refreshEmbStats();
+      }
+    })
+      .then((fn) => {
+        unlistenEmb = fn;
       })
       .catch(() => {});
 
@@ -309,6 +378,7 @@ export function App() {
         p.status === "paused"
       ) {
         refreshRoots();
+        refreshEmbStats();
       }
     })
       .then((fn) => {
@@ -321,8 +391,10 @@ export function App() {
       unlistenActivated?.();
       unlistenStatus?.();
       unlistenProgress?.();
+      unlistenModel?.();
+      unlistenEmb?.();
     };
-  }, [focusSearch, refreshRoots]);
+  }, [focusSearch, refreshEmbStats, refreshRoots]);
 
   useEffect(() => {
     if (view !== "launcher" || !hasActiveSearch) {
@@ -339,6 +411,7 @@ export function App() {
       void invoke<SearchResponse>("search", {
         query,
         filters,
+        mode: searchMode,
         limit: 50,
       })
         .then((resp) => {
@@ -359,7 +432,7 @@ export function App() {
     }, 120);
 
     return () => window.clearTimeout(timer);
-  }, [filters, hasActiveSearch, query, view]);
+  }, [filters, hasActiveSearch, query, searchMode, view]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -368,6 +441,7 @@ export function App() {
         setView((prev) => {
           if (prev !== "settings") {
             setDraftSettings(settings);
+            refreshEmbStats();
             return "settings";
           }
           focusSearch();
@@ -431,6 +505,7 @@ export function App() {
     hasActiveSearch,
     hideLauncher,
     quickActions,
+    refreshEmbStats,
     searchResults,
     selectedIndex,
     settings,
@@ -469,7 +544,7 @@ export function App() {
               setView("launcher");
             }
           }}
-          placeholder="Search files, folders, or contents (e.g. syllabus ext:pdf)..."
+          placeholder="Describe what you're looking for or type keywords..."
           aria-label="Search query"
           autoFocus
         />
@@ -489,6 +564,7 @@ export function App() {
               focusSearch();
             } else {
               setDraftSettings(settings);
+              refreshEmbStats();
               setView("settings");
             }
           }}
@@ -499,6 +575,17 @@ export function App() {
 
       {view === "launcher" ? (
         <div className="filter-bar">
+          <select
+            className="filter-select"
+            aria-label="Search mode"
+            value={searchMode}
+            onChange={(e) => setSearchMode(e.target.value as SearchMode)}
+          >
+            <option value="hybrid">Hybrid</option>
+            <option value="keyword_only">Keyword</option>
+            <option value="semantic_only">Semantic</option>
+          </select>
+
           <select
             className="filter-select"
             aria-label="Filter by root"
@@ -578,6 +665,9 @@ export function App() {
                 <div className="notice-box">
                   No matching files or content found for{" "}
                   <strong>{query || "selected filters"}</strong>.
+                  {modelStatus && !modelStatus.loaded
+                    ? " (Semantic search unavailable: local model not loaded; using keyword/metadata search.)"
+                    : ""}
                 </div>
               ) : (
                 <ul className="result-list" aria-label="Search results">
@@ -651,7 +741,15 @@ export function App() {
                   <div className="notice-box">
                     <strong>No folders selected yet:</strong> Open{" "}
                     <strong>Manage Indexed Folders</strong> to add folders for
-                    offline metadata and full-text search.
+                    offline metadata, full-text, and semantic search.
+                  </div>
+                ) : null}
+
+                {modelStatus && !modelStatus.loaded ? (
+                  <div className="notice-box">
+                    <strong>Keyword-only mode:</strong> Local embedding model is
+                    not loaded ({modelStatus.error ?? "missing model files"}).
+                    Metadata and FTS5 search remain fully active.
                   </div>
                 ) : null}
 
@@ -811,6 +909,124 @@ export function App() {
           </>
         ) : (
           <form className="settings-form" onSubmit={handleSaveSettings}>
+            <div className="notice-box">
+              <strong>
+                Local Model ({modelStatus?.model_id ?? "BAAI/bge-small-en-v1.5"}
+                ):
+              </strong>{" "}
+              {modelStatus?.loaded
+                ? `Loaded (${modelStatus.dimensions}d, verified=${String(modelStatus.verified)})`
+                : `Not loaded — ${modelStatus?.error ?? "unavailable"}`}
+              <br />
+              <span>
+                Dir: <code>{modelStatus?.model_dir ?? "default"}</code> •
+                License: {modelStatus?.license ?? "MIT"}
+              </span>
+              <br />
+              <span>
+                Semantic Index: {embStats.embedded_files} embedded •{" "}
+                {embStats.pending_files} pending • {embStats.total_chunks} chunks
+                / {embStats.total_vectors} vectors
+              </span>
+              {embProgress ? (
+                <div>
+                  Job: {embProgress.status} ({embProgress.files_processed} files,{" "}
+                  {embProgress.chunks_embedded} chunks
+                  {embProgress.message ? `, ${embProgress.message}` : ""})
+                </div>
+              ) : null}
+            </div>
+
+            <div className="settings-actions">
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => {
+                  setFeedback(null);
+                  void invoke<ModelStatus>("reload_model")
+                    .then((st) => {
+                      setModelStatus(st);
+                      setFeedback(
+                        st.loaded
+                          ? "Local model verified and loaded."
+                          : `Model unavailable: ${st.error ?? "unknown"}`
+                      );
+                    })
+                    .catch((err: unknown) => setFeedback(String(err)));
+                }}
+              >
+                Verify & Load Model
+              </button>
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => {
+                  void invoke<ModelStatus>("unload_model").then(setModelStatus);
+                }}
+              >
+                Unload Model
+              </button>
+              <button
+                type="button"
+                className="primary-btn"
+                onClick={() => {
+                  setFeedback(null);
+                  void invoke("start_embedding_index", { rootId: null }).catch(
+                    (err: unknown) => setFeedback(String(err))
+                  );
+                }}
+              >
+                Index Embeddings
+              </button>
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => void invoke("pause_embedding_index")}
+              >
+                Pause
+              </button>
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => {
+                  void invoke("resume_embedding_index").catch((err: unknown) =>
+                    setFeedback(String(err))
+                  );
+                }}
+              >
+                Resume
+              </button>
+              <button
+                type="button"
+                className="icon-btn danger"
+                onClick={() => {
+                  void invoke<EmbeddingIndexStats>(
+                    "clear_embedding_index"
+                  ).then((st) => {
+                    setEmbStats(st);
+                    setFeedback("Cleared semantic vectors.");
+                  });
+                }}
+              >
+                Clear Vectors
+              </button>
+            </div>
+
+            <label className="field">
+              <span>Local Model Directory (leave blank for default XDG path)</span>
+              <input
+                type="text"
+                value={draftSettings.model_dir ?? ""}
+                onChange={(e) =>
+                  setDraftSettings({
+                    ...draftSettings,
+                    model_dir: e.target.value.trim() ? e.target.value : null,
+                  })
+                }
+                placeholder="~/.local/share/findora/models/bge-small-en-v1.5"
+              />
+            </label>
+
             <label className="field">
               <span>Global Shortcut Trigger (XDG Portal format)</span>
               <input
@@ -887,11 +1103,6 @@ export function App() {
             </div>
 
             {feedback ? <div className="notice-box">{feedback}</div> : null}
-
-            <div className="notice-box">
-              <strong>Manual KDE Shortcut Fallback:</strong> Bind a KDE System
-              Settings custom shortcut to <code>findora-desktop --activate</code>.
-            </div>
           </form>
         )}
       </main>
@@ -900,10 +1111,14 @@ export function App() {
         <span>
           <span className={`status-dot ${shortcutStatus.kind}`} />
           {shortcutStatus.kind === "connected"
-            ? `Shortcut: ${shortcutStatus.trigger}`
+            ? `${shortcutStatus.trigger}`
             : shortcutStatus.kind === "registering"
-              ? "Registering shortcut…"
-              : "Shortcut unavailable"}
+              ? "Registering…"
+              : "No shortcut"}{" "}
+          •{" "}
+          {modelStatus?.loaded
+            ? `Model ready (${modelStatus.dimensions}d)`
+            : "Keyword-only"}
         </span>
         <span>
           {roots.length} root(s) • {totalFiles} files • Enter open • Esc hide

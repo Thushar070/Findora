@@ -7,6 +7,16 @@ use thiserror::Error;
 /// Default XDG GlobalShortcuts trigger for Phase 1.
 pub const DEFAULT_SHORTCUT_TRIGGER: &str = "CTRL+SHIFT+space";
 
+/// Default local embedding model identifier (Phase 4).
+pub const DEFAULT_MODEL_ID: &str = "BAAI/bge-small-en-v1.5";
+/// Default local embedding model version.
+pub const DEFAULT_MODEL_VERSION: &str = "1.5";
+/// Default local embedding vector dimensions.
+pub const DEFAULT_MODEL_DIMS: usize = 384;
+/// Verified SHA-256 of `BAAI/bge-small-en-v1.5/onnx/model.onnx`.
+pub const DEFAULT_MODEL_ONNX_SHA256: &str =
+    "828e1496d7fabb79cfa4dcd84fa38625c0d3d21da474a00f08db0f559940cf35";
+
 /// Core error categories shared across Findora crates.
 #[derive(Debug, Error, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FindoraError {
@@ -118,6 +128,24 @@ impl Default for ExclusionConfig {
     }
 }
 
+/// Document chunking configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChunkConfig {
+    pub chunk_chars: usize,
+    pub overlap_chars: usize,
+    pub min_chunk_chars: usize,
+}
+
+impl Default for ChunkConfig {
+    fn default() -> Self {
+        Self {
+            chunk_chars: 800,
+            overlap_chars: 160,
+            min_chunk_chars: 40,
+        }
+    }
+}
+
 /// Persisted launcher settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -126,6 +154,10 @@ pub struct LauncherSettings {
     pub start_hidden: bool,
     pub hide_on_blur: bool,
     pub exclusions: ExclusionConfig,
+    pub model_dir: Option<String>,
+    pub expected_model_sha256: Option<String>,
+    pub embedding_batch_size: usize,
+    pub chunk_config: ChunkConfig,
 }
 
 impl Default for LauncherSettings {
@@ -135,6 +167,10 @@ impl Default for LauncherSettings {
             start_hidden: false,
             hide_on_blur: false,
             exclusions: ExclusionConfig::default(),
+            model_dir: None,
+            expected_model_sha256: Some(DEFAULT_MODEL_ONNX_SHA256.to_string()),
+            embedding_batch_size: 16,
+            chunk_config: ChunkConfig::default(),
         }
     }
 }
@@ -268,7 +304,77 @@ pub enum MatchCategory {
     FilenameSubstring,
     RelativePath,
     FullText,
+    Semantic,
+    Hybrid,
     MetadataFilter,
+}
+
+/// Search execution mode.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchMode {
+    #[default]
+    Hybrid,
+    KeywordOnly,
+    SemanticOnly,
+}
+
+/// Local embedding model availability and verification status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelStatus {
+    pub installed: bool,
+    pub loaded: bool,
+    pub model_id: String,
+    pub model_version: String,
+    pub dimensions: usize,
+    pub model_dir: String,
+    pub verified: bool,
+    pub sha256: Option<String>,
+    pub license: String,
+    pub error: Option<String>,
+}
+
+/// Real-time embedding indexing progress event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmbeddingProgressEvent {
+    pub status: String,
+    pub files_processed: i64,
+    pub chunks_embedded: i64,
+    pub errors_count: i64,
+    pub message: Option<String>,
+}
+
+/// Summary of persisted embedding index state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmbeddingIndexStats {
+    pub total_chunks: i64,
+    pub total_vectors: i64,
+    pub embedded_files: i64,
+    pub pending_files: i64,
+}
+
+/// Resolves the default local model directory under XDG data directory.
+#[must_use]
+pub fn default_model_dir() -> PathBuf {
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME")
+        && !xdg.is_empty()
+    {
+        return PathBuf::from(xdg)
+            .join("findora")
+            .join("models")
+            .join("bge-small-en-v1.5");
+    }
+    if let Some(home) = std::env::var_os("HOME")
+        && !home.is_empty()
+    {
+        return PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("findora")
+            .join("models")
+            .join("bge-small-en-v1.5");
+    }
+    PathBuf::from("models").join("bge-small-en-v1.5")
 }
 
 /// Single search result returned to the launcher UI.
@@ -441,7 +547,7 @@ mod tests {
             shortcut: "ALT+space".to_string(),
             start_hidden: true,
             hide_on_blur: true,
-            exclusions: ExclusionConfig::default(),
+            ..LauncherSettings::default()
         };
         save_settings(&path, &custom).expect("save settings should succeed");
         let loaded = load_settings(&path).expect("load settings should succeed");
