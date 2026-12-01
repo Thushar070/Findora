@@ -17,12 +17,14 @@ import type {
   MatchCategory,
   ModelStatus,
   RootSummary,
+  RootSyncStatus,
   ScanProgressEvent,
   SearchFilters,
   SearchMode,
   SearchResponse,
   SearchResult,
   ShortcutStatus,
+  SyncStatusPayload,
 } from "./types";
 
 const DEFAULT_SETTINGS: LauncherSettings = {
@@ -56,6 +58,8 @@ const DEFAULT_SETTINGS: LauncherSettings = {
     overlap_chars: 160,
     min_chunk_chars: 40,
   },
+  monitoring_enabled: true,
+  debounce_ms: 250,
 };
 
 const EMPTY_FILTERS: SearchFilters = {
@@ -166,6 +170,10 @@ export function App() {
   });
   const [embProgress, setEmbProgress] =
     useState<EmbeddingProgressEvent | null>(null);
+  const [syncStatus, setSyncStatus] = useState<SyncStatusPayload>({
+    monitoring_enabled: true,
+    roots: [],
+  });
   const [feedback, setFeedback] = useState<string | null>(null);
 
   const hasActiveSearch =
@@ -193,6 +201,12 @@ export function App() {
   const refreshEmbStats = useCallback(() => {
     void invoke<EmbeddingIndexStats>("get_embedding_stats")
       .then((s) => setEmbStats(s))
+      .catch(() => {});
+  }, []);
+
+  const refreshSyncStatus = useCallback(() => {
+    void invoke<SyncStatusPayload>("get_sync_status")
+      .then((s) => setSyncStatus(s))
       .catch(() => {});
   }, []);
 
@@ -312,6 +326,7 @@ export function App() {
         setRoots(payload.roots);
         setModelStatus(payload.model_status);
         setEmbStats(payload.embedding_stats);
+        setSyncStatus(payload.sync_status);
       })
       .catch(() => {});
 
@@ -537,6 +552,23 @@ export function App() {
   };
 
   const totalFiles = roots.reduce((acc, r) => acc + r.file_count, 0);
+
+  const syncByRootId = useMemo(() => {
+    const map = new Map<number, RootSyncStatus>();
+    for (const st of syncStatus.roots) {
+      map.set(st.root_id, st);
+    }
+    return map;
+  }, [syncStatus.roots]);
+
+  useEffect(() => {
+    if (view !== "folders") {
+      return;
+    }
+    refreshSyncStatus();
+    const id = window.setInterval(refreshSyncStatus, 2000);
+    return () => window.clearInterval(id);
+  }, [view, refreshSyncStatus]);
 
   return (
     <div className="launcher-shell">
@@ -819,6 +851,37 @@ export function App() {
               </button>
             </div>
 
+            <div className="notice-box">
+              <strong>Live Filesystem Monitoring:</strong>{" "}
+              {syncStatus.monitoring_enabled ? "Enabled (inotify)" : "Paused"}{" "}
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => {
+                  setRootError(null);
+                  void invoke<SyncStatusPayload>("set_monitoring_enabled", {
+                    enabled: !syncStatus.monitoring_enabled,
+                  })
+                    .then((st) => {
+                      setSyncStatus(st);
+                      setSettings((prev) => ({
+                        ...prev,
+                        monitoring_enabled: st.monitoring_enabled,
+                      }));
+                      setDraftSettings((prev) => ({
+                        ...prev,
+                        monitoring_enabled: st.monitoring_enabled,
+                      }));
+                    })
+                    .catch((err: unknown) => setRootError(String(err)));
+                }}
+              >
+                {syncStatus.monitoring_enabled
+                  ? "Pause Monitoring"
+                  : "Enable Monitoring"}
+              </button>
+            </div>
+
             {rootError ? (
               <div className="notice-box error">{rootError}</div>
             ) : null}
@@ -830,97 +893,150 @@ export function App() {
               </div>
             ) : (
               <ul className="root-list">
-                {roots.map((root) => (
-                  <li key={root.id} className="root-card">
-                    <div className="root-header">
-                      <span className="root-title">{root.display_name}</span>
-                      <span className={`badge ${root.status}`}>
-                        {root.status}
-                      </span>
-                    </div>
-                    <div className="root-path">{root.path}</div>
-                    {root.last_error ? (
-                      <div className="notice-box error">{root.last_error}</div>
-                    ) : null}
-                    <div className="root-meta">
-                      <span>
-                        {root.file_count} files • {root.dir_count} dirs •{" "}
-                        {formatTimestamp(root.last_scan_at)}
-                      </span>
-                      <div className="root-actions">
-                        {root.paused ? (
-                          <button
-                            type="button"
-                            className="icon-btn"
-                            onClick={() => {
-                              setRootError(null);
-                              void invoke<RootSummary>("resume_root", {
-                                rootId: root.id,
-                              })
-                                .then(refreshRoots)
-                                .catch((err: unknown) =>
-                                  setRootError(String(err))
-                                );
-                            }}
-                          >
-                            Resume
-                          </button>
-                        ) : (
-                          <>
+                {roots.map((root) => {
+                  const rSync = syncByRootId.get(root.id);
+                  return (
+                    <li key={root.id} className="root-card">
+                      <div className="root-header">
+                        <span className="root-title">{root.display_name}</span>
+                        <span className={`badge ${root.status}`}>
+                          {root.status}
+                        </span>
+                      </div>
+                      <div className="root-path">{root.path}</div>
+                      {root.last_error ? (
+                        <div className="notice-box error">{root.last_error}</div>
+                      ) : null}
+                      {rSync?.last_error ? (
+                        <div className="notice-box error">
+                          Sync warning: {rSync.last_error}
+                        </div>
+                      ) : null}
+                      <div className="root-meta">
+                        <span>
+                          {root.file_count} files • {root.dir_count} dirs •{" "}
+                          {formatTimestamp(root.last_scan_at)}
+                          {rSync ? (
+                            <>
+                              {" "}
+                              •{" "}
+                              {rSync.watch_active
+                                ? `Watching (${rSync.watched_dirs} dirs)`
+                                : "Watcher stopped"}
+                              {rSync.pending_events > 0 ||
+                              rSync.processing_files > 0
+                                ? ` • ${rSync.pending_events} queued / ${rSync.processing_files} syncing`
+                                : ""}
+                              {rSync.overflow_count > 0
+                                ? ` • ${rSync.overflow_count} overflow(s)`
+                                : ""}
+                              {rSync.needs_reconcile
+                                ? " • Reconcile needed"
+                                : ""}
+                              {rSync.last_sync_at
+                                ? ` • Synced ${formatTimestamp(rSync.last_sync_at)}`
+                                : ""}
+                            </>
+                          ) : null}
+                        </span>
+                        <div className="root-actions">
+                          {root.paused ? (
                             <button
                               type="button"
                               className="icon-btn"
                               onClick={() => {
                                 setRootError(null);
-                                void invoke("start_root_scan", {
-                                  rootId: root.id,
-                                }).catch((err: unknown) =>
-                                  setRootError(String(err))
-                                );
-                              }}
-                            >
-                              Scan
-                            </button>
-                            <button
-                              type="button"
-                              className="icon-btn"
-                              onClick={() => {
-                                setRootError(null);
-                                void invoke<RootSummary>("pause_root", {
+                                void invoke<RootSummary>("resume_root", {
                                   rootId: root.id,
                                 })
-                                  .then(refreshRoots)
+                                  .then(() => {
+                                    refreshRoots();
+                                    refreshSyncStatus();
+                                  })
                                   .catch((err: unknown) =>
                                     setRootError(String(err))
                                   );
                               }}
                             >
-                              Pause
+                              Resume
                             </button>
-                          </>
-                        )}
-                        <button
-                          type="button"
-                          className="icon-btn danger"
-                          onClick={() => {
-                            setRootError(null);
-                            void invoke("remove_root", { rootId: root.id })
-                              .then(() =>
-                                setRoots((prev) =>
-                                  prev.filter((r) => r.id !== root.id)
-                                )
-                              )
-                              .catch((err: unknown) =>
-                                setRootError(String(err))
-                              );
-                          }}
-                        >
-                          Remove
-                        </button>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                className="icon-btn"
+                                onClick={() => {
+                                  setRootError(null);
+                                  void invoke("start_root_scan", {
+                                    rootId: root.id,
+                                  }).catch((err: unknown) =>
+                                    setRootError(String(err))
+                                  );
+                                }}
+                              >
+                                Scan
+                              </button>
+                              <button
+                                type="button"
+                                className="icon-btn"
+                                onClick={() => {
+                                  setRootError(null);
+                                  void invoke("trigger_root_reconcile", {
+                                    rootId: root.id,
+                                  })
+                                    .then(refreshSyncStatus)
+                                    .catch((err: unknown) =>
+                                      setRootError(String(err))
+                                    );
+                                }}
+                              >
+                                Reconcile
+                              </button>
+                              <button
+                                type="button"
+                                className="icon-btn"
+                                onClick={() => {
+                                  setRootError(null);
+                                  void invoke<RootSummary>("pause_root", {
+                                    rootId: root.id,
+                                  })
+                                    .then(() => {
+                                      refreshRoots();
+                                      refreshSyncStatus();
+                                    })
+                                    .catch((err: unknown) =>
+                                      setRootError(String(err))
+                                    );
+                                }}
+                              >
+                                Pause
+                              </button>
+                            </>
+                          )}
+                          <button
+                            type="button"
+                            className="icon-btn danger"
+                            onClick={() => {
+                              setRootError(null);
+                              void invoke("remove_root", { rootId: root.id })
+                                .then(() => {
+                                  setRoots((prev) =>
+                                    prev.filter((r) => r.id !== root.id)
+                                  );
+                                  refreshSyncStatus();
+                                })
+                                .catch((err: unknown) =>
+                                  setRootError(String(err))
+                                );
+                            }}
+                          >
+                            Remove
+                          </button>
+                        </div>
                       </div>
-                    </div>
-                  </li>
-                ))}
+                    </li>
+                  );
+                })}
               </ul>
             )}
           </>
@@ -1106,6 +1222,36 @@ export function App() {
               <span>Hide launcher when window loses focus</span>
             </label>
 
+            <label className="checkbox-row">
+              <input
+                type="checkbox"
+                checked={draftSettings.monitoring_enabled}
+                onChange={(e) =>
+                  setDraftSettings({
+                    ...draftSettings,
+                    monitoring_enabled: e.target.checked,
+                  })
+                }
+              />
+              <span>Enable live filesystem monitoring (inotify)</span>
+            </label>
+
+            <label className="field">
+              <span>Sync Debounce Window (ms, 50–5000)</span>
+              <input
+                type="number"
+                min={50}
+                max={5000}
+                value={draftSettings.debounce_ms}
+                onChange={(e) =>
+                  setDraftSettings({
+                    ...draftSettings,
+                    debounce_ms: Number(e.target.value) || 250,
+                  })
+                }
+              />
+            </label>
+
             <div className="settings-actions">
               <button type="submit" className="primary-btn">
                 Save Settings
@@ -1138,7 +1284,10 @@ export function App() {
             : "Keyword-only"}
         </span>
         <span>
-          {roots.length} root(s) • {totalFiles} files • Enter open • Esc hide
+          {syncStatus.monitoring_enabled
+            ? `Sync: On (${syncStatus.roots.filter((r) => r.watch_active).length})`
+            : "Sync: Off"}{" "}
+          • {roots.length} root(s) • {totalFiles} files • Enter open • Esc hide
         </span>
       </footer>
     </div>

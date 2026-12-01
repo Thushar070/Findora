@@ -1,0 +1,18 @@
+[package]
+name = "findora-sync"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+findora-common = { path = "../findora-common" }
+findora-embeddings = { path = "../findora-embeddings" }
+findora-extract = { path = "../findora-extract" }
+findora-filesystem = { path = "../findora-filesystem" }
+findora-parse = { path = "../findora-parse" }
+findora-storage = { path = "../findora-storage" }
+inotify = "0.11"
+
+[dev-dependencies]
+findora-search = { path = "../findora-search" }

@@ -9,17 +9,21 @@ mod scanner;
 use ashpd::desktop::file_chooser::SelectedFiles;
 use embedder::{EmbeddingCoordinator, ModelRuntime, resolve_model_dir};
 use findora_common::{
-    DEFAULT_MODEL_DIMS, DEFAULT_MODEL_ID, EmbeddingIndexStats, LauncherSettings, ModelStatus,
-    RootSummary, SearchFilters, SearchMode, SearchResponse, ShortcutStatus, default_database_path,
-    default_settings_path, load_settings, save_settings, validate_shortcut_trigger,
+    ChunkConfig, DEFAULT_MODEL_DIMS, DEFAULT_MODEL_ID, EmbeddingIndexStats, ExtractionConfig,
+    LauncherSettings, ModelStatus, RootSummary, SearchFilters, SearchMode, SearchResponse,
+    ShortcutStatus, SyncStatusPayload, default_database_path, default_settings_path, load_settings,
+    save_settings, validate_shortcut_trigger,
 };
 use findora_filesystem::validate_root_candidate;
 use findora_search::execute_hybrid_search;
 use findora_storage::Storage;
+use findora_sync::{EmbedBatchFn, SyncContext, WatcherPool, reconcile_root};
 use scanner::ScanCoordinator;
 use serde::Serialize;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow, WindowEvent};
 use tokio::sync::watch;
 
@@ -32,6 +36,7 @@ struct AppState {
     coordinator: Arc<ScanCoordinator>,
     model: Arc<Mutex<ModelRuntime>>,
     emb_coordinator: Arc<EmbeddingCoordinator>,
+    watcher_pool: Arc<Mutex<WatcherPool>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -41,6 +46,102 @@ struct LauncherStatePayload {
     roots: Vec<RootSummary>,
     model_status: ModelStatus,
     embedding_stats: EmbeddingIndexStats,
+    sync_status: SyncStatusPayload,
+}
+
+fn make_optional_embed_fn(model: Arc<Mutex<ModelRuntime>>) -> EmbedBatchFn {
+    Arc::new(move |texts: &[&str]| {
+        let mut rt = model
+            .lock()
+            .map_err(|_| "model lock poisoned".to_string())?;
+        if !rt.is_loaded() {
+            return Err("embedding model not loaded".to_string());
+        }
+        rt.embed_documents(texts)
+    })
+}
+
+fn build_sync_context(state: &AppState, settings: &LauncherSettings) -> SyncContext {
+    SyncContext {
+        storage: Arc::clone(&state.storage),
+        exclusions: settings.exclusions.clone(),
+        extraction_config: ExtractionConfig::default(),
+        chunk_config: ChunkConfig::default(),
+        embed_batch: Some(make_optional_embed_fn(Arc::clone(&state.model))),
+    }
+}
+
+fn build_sync_status(
+    state: &AppState,
+    monitoring_enabled: bool,
+) -> Result<SyncStatusPayload, String> {
+    let db = state
+        .storage
+        .lock()
+        .map_err(|_| "storage lock poisoned".to_string())?;
+    let roots_list = db.list_roots().map_err(|e| e.to_string())?;
+    let pool = state
+        .watcher_pool
+        .lock()
+        .map_err(|_| "watcher pool lock poisoned".to_string())?;
+    let roots = roots_list
+        .into_iter()
+        .map(|r| pool.status_for(r.id, &db))
+        .collect();
+    Ok(SyncStatusPayload {
+        monitoring_enabled,
+        roots,
+    })
+}
+
+fn start_root_watcher_if_enabled(
+    state: &AppState,
+    root_id: i64,
+    root_path: &str,
+    settings: &LauncherSettings,
+) -> Result<(), String> {
+    if !settings.monitoring_enabled {
+        return Ok(());
+    }
+    let ctx = build_sync_context(state, settings);
+    let debounce = Duration::from_millis(settings.debounce_ms.clamp(50, 5_000));
+    let mut pool = state
+        .watcher_pool
+        .lock()
+        .map_err(|_| "watcher pool lock poisoned".to_string())?;
+    pool.start_root(ctx, root_id, PathBuf::from(root_path), debounce);
+    Ok(())
+}
+
+fn sync_watchers_to_settings(state: &AppState, settings: &LauncherSettings) -> Result<(), String> {
+    if !settings.monitoring_enabled {
+        let mut pool = state
+            .watcher_pool
+            .lock()
+            .map_err(|_| "watcher pool lock poisoned".to_string())?;
+        pool.stop_all();
+        return Ok(());
+    }
+    let roots = {
+        let db = state
+            .storage
+            .lock()
+            .map_err(|_| "storage lock poisoned".to_string())?;
+        db.list_roots().map_err(|e| e.to_string())?
+    };
+    let ctx = build_sync_context(state, settings);
+    let debounce = Duration::from_millis(settings.debounce_ms.clamp(50, 5_000));
+    let mut pool = state
+        .watcher_pool
+        .lock()
+        .map_err(|_| "watcher pool lock poisoned".to_string())?;
+    pool.stop_all();
+    for root in roots {
+        if !root.paused {
+            pool.start_root(ctx.clone(), root.id, PathBuf::from(&root.path), debounce);
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -71,12 +172,14 @@ fn get_launcher_state(state: State<'_, Arc<AppState>>) -> Result<LauncherStatePa
         .lock()
         .map_err(|_| "model lock poisoned".to_string())?
         .status();
+    let sync_status = build_sync_status(&state, settings.monitoring_enabled)?;
     Ok(LauncherStatePayload {
         settings,
         shortcut_status,
         roots,
         model_status,
         embedding_stats,
+        sync_status,
     })
 }
 
@@ -102,6 +205,9 @@ fn update_settings(
         .lock()
         .map_err(|_| "settings lock poisoned".to_string())?;
     let shortcut_changed = guard.shortcut != new_settings.shortcut;
+    let watcher_settings_changed = guard.monitoring_enabled != new_settings.monitoring_enabled
+        || guard.debounce_ms != new_settings.debounce_ms
+        || guard.exclusions != new_settings.exclusions;
     save_settings(&state.settings_path, &new_settings).map_err(|e| e.to_string())?;
     *guard = new_settings.clone();
     drop(guard);
@@ -109,7 +215,70 @@ fn update_settings(
     if shortcut_changed {
         let _ = state.shortcut_tx.send(new_settings.shortcut.clone());
     }
+    if watcher_settings_changed {
+        sync_watchers_to_settings(&state, &new_settings)?;
+    }
     Ok(new_settings)
+}
+
+#[tauri::command]
+fn get_sync_status(state: State<'_, Arc<AppState>>) -> Result<SyncStatusPayload, String> {
+    let monitoring_enabled = state
+        .settings
+        .lock()
+        .map_err(|_| "settings lock poisoned".to_string())?
+        .monitoring_enabled;
+    build_sync_status(&state, monitoring_enabled)
+}
+
+#[tauri::command]
+fn set_monitoring_enabled(
+    state: State<'_, Arc<AppState>>,
+    enabled: bool,
+) -> Result<SyncStatusPayload, String> {
+    let updated = {
+        let mut guard = state
+            .settings
+            .lock()
+            .map_err(|_| "settings lock poisoned".to_string())?;
+        let mut next = guard.clone();
+        next.monitoring_enabled = enabled;
+        save_settings(&state.settings_path, &next).map_err(|e| e.to_string())?;
+        *guard = next.clone();
+        next
+    };
+    sync_watchers_to_settings(&state, &updated)?;
+    build_sync_status(&state, updated.monitoring_enabled)
+}
+
+#[tauri::command]
+fn trigger_root_reconcile(state: State<'_, Arc<AppState>>, root_id: i64) -> Result<(), String> {
+    let root = {
+        let db = state
+            .storage
+            .lock()
+            .map_err(|_| "storage lock poisoned".to_string())?;
+        db.get_root(root_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("root {root_id} not found"))?
+    };
+    let settings = state
+        .settings
+        .lock()
+        .map_err(|_| "settings lock poisoned".to_string())?
+        .clone();
+    let ctx = build_sync_context(&state, &settings);
+    let path = PathBuf::from(&root.path);
+    std::thread::Builder::new()
+        .name(format!("findora-reconcile-{root_id}"))
+        .spawn(move || {
+            let stop = AtomicBool::new(false);
+            if let Err(err) = reconcile_root(&ctx, root_id, &path, &stop) {
+                eprintln!("[findora] reconcile failed for root {root_id}: {err}");
+            }
+        })
+        .map_err(|e| format!("failed to spawn reconcile thread: {e}"))?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -191,11 +360,10 @@ fn add_root(
         .map_err(|e| e.to_string())?
     };
 
-    let exclusions = state
+    let settings = state
         .settings
         .lock()
         .map_err(|_| "settings lock poisoned".to_string())?
-        .exclusions
         .clone();
 
     scanner::spawn_root_scan(
@@ -203,8 +371,10 @@ fn add_root(
         Arc::clone(&state.coordinator),
         Arc::clone(&state.storage),
         root.id,
-        exclusions,
+        settings.exclusions.clone(),
     )?;
+
+    start_root_watcher_if_enabled(&state, root.id, &root.path, &settings)?;
 
     Ok(root)
 }
@@ -234,6 +404,13 @@ fn start_root_scan(
 #[tauri::command]
 fn pause_root(state: State<'_, Arc<AppState>>, root_id: i64) -> Result<RootSummary, String> {
     state.coordinator.cancel_if_running(root_id);
+    {
+        let mut pool = state
+            .watcher_pool
+            .lock()
+            .map_err(|_| "watcher pool lock poisoned".to_string())?;
+        pool.stop_root(root_id);
+    }
     let mut db = state
         .storage
         .lock()
@@ -256,21 +433,23 @@ fn resume_root(
             .map_err(|e| e.to_string())?
     };
 
+    let settings = state
+        .settings
+        .lock()
+        .map_err(|_| "settings lock poisoned".to_string())?
+        .clone();
+
     if !state.coordinator.is_scanning(root_id) {
-        let exclusions = state
-            .settings
-            .lock()
-            .map_err(|_| "settings lock poisoned".to_string())?
-            .exclusions
-            .clone();
         scanner::spawn_root_scan(
             app,
             Arc::clone(&state.coordinator),
             Arc::clone(&state.storage),
             root_id,
-            exclusions,
+            settings.exclusions.clone(),
         )?;
     }
+
+    start_root_watcher_if_enabled(&state, updated.id, &updated.path, &settings)?;
 
     Ok(updated)
 }
@@ -278,6 +457,13 @@ fn resume_root(
 #[tauri::command]
 fn remove_root(state: State<'_, Arc<AppState>>, root_id: i64) -> Result<(), String> {
     state.coordinator.cancel_if_running(root_id);
+    {
+        let mut pool = state
+            .watcher_pool
+            .lock()
+            .map_err(|_| "watcher pool lock poisoned".to_string())?;
+        pool.stop_root(root_id);
+    }
     let mut db = state
         .storage
         .lock()
@@ -533,6 +719,8 @@ fn main() {
     )));
     let (shortcut_tx, shortcut_rx) = watch::channel(initial_settings.shortcut.clone());
 
+    let watcher_pool = Arc::new(Mutex::new(WatcherPool::default()));
+
     let app_state = Arc::new(AppState {
         settings_path,
         settings: Mutex::new(initial_settings.clone()),
@@ -542,8 +730,10 @@ fn main() {
         coordinator,
         model,
         emb_coordinator,
+        watcher_pool,
     });
 
+    let state_for_setup = Arc::clone(&app_state);
     let state_for_blur = Arc::clone(&app_state);
     let state_for_portal = Arc::clone(&app_state);
 
@@ -555,6 +745,9 @@ fn main() {
             show_launcher,
             update_settings,
             retry_shortcut_registration,
+            get_sync_status,
+            set_monitoring_enabled,
+            trigger_root_reconcile,
             pick_folder,
             list_roots,
             add_root,
@@ -587,6 +780,47 @@ fn main() {
 
             if !initial_settings.start_hidden {
                 present_main_window(app.handle());
+            }
+
+            if initial_settings.monitoring_enabled {
+                let startup_roots = {
+                    let db = state_for_setup
+                        .storage
+                        .lock()
+                        .map_err(|_| "storage lock poisoned")?;
+                    let roots = db.list_roots().map_err(|e| e.to_string())?;
+                    let mut items = Vec::with_capacity(roots.len());
+                    for root in roots {
+                        let (_, _, needs_reconcile, _, _) = db
+                            .get_root_sync_state(root.id)
+                            .unwrap_or((None, None, false, 0, None));
+                        items.push((root, needs_reconcile));
+                    }
+                    items
+                };
+                let ctx = build_sync_context(&state_for_setup, &initial_settings);
+                let debounce = Duration::from_millis(initial_settings.debounce_ms.clamp(50, 5_000));
+                if let Ok(mut pool) = state_for_setup.watcher_pool.lock() {
+                    for (root, needs_reconcile) in startup_roots {
+                        if root.paused {
+                            continue;
+                        }
+                        if needs_reconcile {
+                            let rec_ctx = ctx.clone();
+                            let rec_path = PathBuf::from(&root.path);
+                            let rec_id = root.id;
+                            let _ = std::thread::Builder::new()
+                                .name(format!("findora-startup-reconcile-{rec_id}"))
+                                .spawn(move || {
+                                    let stop = AtomicBool::new(false);
+                                    if let Err(err) = reconcile_root(&rec_ctx, rec_id, &rec_path, &stop) {
+                                        eprintln!("[findora] startup reconcile failed for root {rec_id}: {err}");
+                                    }
+                                });
+                        }
+                        pool.start_root(ctx.clone(), root.id, PathBuf::from(&root.path), debounce);
+                    }
+                }
             }
 
             let portal_handle = app.handle().clone();

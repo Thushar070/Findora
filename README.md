@@ -4,7 +4,7 @@
 
 Findora is a fully offline, local-first semantic filesystem search and navigation application for Linux (primary target: Kali Linux Rolling, KDE Plasma 6, Wayland, x86_64).
 
-## Current Status: Phase 5 (Document & Source-Code Understanding)
+## Current Status: Phase 6 (Incremental Filesystem Monitoring & Synchronization)
 
 Implemented:
 - **Phase 0:** Cargo workspace, React + TypeScript + Vite frontend, CI workflow, and offline/storage/watcher/Wayland feasibility prototypes.
@@ -13,6 +13,7 @@ Implemented:
 - **Phase 3:** Local content extraction (`crates/findora-extract`: plain text/source, DOCX, PDF), SQLite FTS5 indexing (`entries_fts` with BM25 & snippets), metadata + full-text search, root-validated desktop file actions, and debounced launcher search UI.
 - **Phase 4:** Fully offline local embeddings (`crates/findora-embeddings` with `BAAI/bge-small-en-v1.5`, SHA-256 verification, and context-preserving chunking), persistent `sqlite-vec` cosine vector storage, Reciprocal Rank Fusion (RRF) hybrid search (`crates/findora-search`), incremental background embedding indexing (`src-tauri/src/embedder.rs`), and model status / search mode controls.
 - **Phase 5:** Structured AST & document understanding (`crates/findora-parse` with Tree-sitter for Rust, Python, Java, JS, TS, TSX, C, C++, HTML, CSS, plus SQL, Markdown/MDX, DOCX, and page-level PDF), SQLite V4 `symbols` / `symbol_relationships` / `document_sections` storage, incremental parsing, and structure-aware hybrid search & UI presentation.
+- **Phase 6:** Incremental Linux `inotify` filesystem monitoring & synchronization (`crates/findora-sync`), V5 `root_sync_state` + incremental SQLite upsert/rename/subtree-delete operations, new-directory race closure, `IN_MOVED_FROM`/`IN_MOVED_TO` cookie pairing, bounded debounce coalescing, `IN_Q_OVERFLOW` reconciliation recovery, and live watcher status & controls in the UI.
 
 ## System Prerequisites (Debian / Kali Linux)
 

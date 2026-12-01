@@ -104,6 +104,9 @@ pub struct StoredSearchHit {
     pub snippet: Option<String>,
 }
 
+/// Tuple returned by [`Storage::get_root_sync_state`].
+pub type RootSyncStateRow = (Option<i64>, Option<i64>, bool, i64, Option<String>);
+
 /// Candidate file awaiting chunking & embedding generation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EmbeddingCandidate {
@@ -522,6 +525,31 @@ impl Storage {
             tx.execute(
                 "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
                 params![4i64, "structured_symbols_and_sections", now_unix_secs()],
+            )
+            .map_err(map_sqlite_err)?;
+            tx.commit().map_err(map_sqlite_err)?;
+        }
+
+        if current < 5 {
+            let tx = self.conn.transaction().map_err(map_sqlite_err)?;
+            tx.execute_batch(
+                "CREATE TABLE root_sync_state (
+                    root_id INTEGER PRIMARY KEY REFERENCES roots(id) ON DELETE CASCADE,
+                    last_sync_at INTEGER,
+                    last_reconcile_at INTEGER,
+                    needs_reconcile INTEGER NOT NULL DEFAULT 1,
+                    overflow_count INTEGER NOT NULL DEFAULT 0,
+                    last_error TEXT
+                );
+
+                INSERT OR IGNORE INTO root_sync_state (root_id, last_reconcile_at, needs_reconcile)
+                SELECT id, last_scan_at, CASE WHEN last_scan_at IS NULL THEN 1 ELSE 0 END FROM roots;",
+            )
+            .map_err(map_sqlite_err)?;
+
+            tx.execute(
+                "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
+                params![5i64, "sync_state_and_incremental_ops", now_unix_secs()],
             )
             .map_err(map_sqlite_err)?;
             tx.commit().map_err(map_sqlite_err)?;
@@ -1955,6 +1983,301 @@ impl Storage {
             .map_err(map_sqlite_err)?;
         Ok((sym, rel, sec))
     }
+
+    /// Upserts a single entry (file or directory) and updates `entries_fts` transactionally.
+    pub fn upsert_single_entry(
+        &mut self,
+        root_id: i64,
+        entry: &DiscoveredEntry,
+    ) -> Result<Option<i64>, FindoraError> {
+        let tx = self.conn.transaction().map_err(map_sqlite_err)?;
+        let exists: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM roots WHERE id = ?1",
+                params![root_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(map_sqlite_err)?;
+        if exists.is_none() {
+            return Ok(None);
+        }
+
+        let scan_gen: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(scan_gen), 1) FROM entries WHERE root_id = ?1",
+                params![root_id],
+                |r| r.get(0),
+            )
+            .map_err(map_sqlite_err)?;
+
+        let entry_id: i64 = tx
+            .query_row(
+                "INSERT INTO entries (
+                    root_id, relative_path, path_bytes, parent_rel_path, name,
+                    extension, entry_type, size_bytes, modified_ts, created_ts,
+                    inode, device_id, scan_gen
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                ON CONFLICT(root_id, relative_path) DO UPDATE SET
+                    path_bytes = excluded.path_bytes,
+                    parent_rel_path = excluded.parent_rel_path,
+                    name = excluded.name,
+                    extension = excluded.extension,
+                    entry_type = excluded.entry_type,
+                    size_bytes = excluded.size_bytes,
+                    modified_ts = excluded.modified_ts,
+                    created_ts = excluded.created_ts,
+                    inode = excluded.inode,
+                    device_id = excluded.device_id,
+                    scan_gen = excluded.scan_gen
+                RETURNING id",
+                params![
+                    root_id,
+                    entry.relative_path,
+                    entry.path_bytes,
+                    entry.parent_rel_path,
+                    entry.name,
+                    entry.extension,
+                    entry.entry_type.as_str(),
+                    entry.size_bytes,
+                    entry.modified_ts,
+                    entry.created_ts,
+                    entry.inode,
+                    entry.device_id,
+                    scan_gen,
+                ],
+                |r| r.get(0),
+            )
+            .map_err(map_sqlite_err)?;
+
+        tx.execute(
+            "DELETE FROM entries_fts WHERE rowid = ?1",
+            params![entry_id],
+        )
+        .map_err(map_sqlite_err)?;
+        tx.execute(
+            "INSERT INTO entries_fts(rowid, name, relative_path, content)
+             VALUES (?1, ?2, ?3, COALESCE((SELECT extracted_text FROM entry_contents WHERE entry_id = ?1), ''))",
+            params![entry_id, entry.name, entry.relative_path],
+        )
+        .map_err(map_sqlite_err)?;
+
+        tx.commit().map_err(map_sqlite_err)?;
+        Ok(Some(entry_id))
+    }
+
+    /// Deletes a single entry by `(root_id, relative_path)` and cascades all derived records.
+    pub fn delete_entry_by_rel_path(
+        &mut self,
+        root_id: i64,
+        relative_path: &str,
+    ) -> Result<bool, FindoraError> {
+        let tx = self.conn.transaction().map_err(map_sqlite_err)?;
+        let affected = tx
+            .execute(
+                "DELETE FROM entries WHERE root_id = ?1 AND relative_path = ?2",
+                params![root_id, relative_path],
+            )
+            .map_err(map_sqlite_err)?;
+        tx.commit().map_err(map_sqlite_err)?;
+        Ok(affected > 0)
+    }
+
+    /// Deletes a directory entry and all descendant entries under `dir_rel_path`.
+    pub fn delete_directory_subtree(
+        &mut self,
+        root_id: i64,
+        dir_rel_path: &str,
+    ) -> Result<usize, FindoraError> {
+        let tx = self.conn.transaction().map_err(map_sqlite_err)?;
+        let prefix_pattern = format!("{}/%", escape_like(dir_rel_path));
+        let affected = tx
+            .execute(
+                "DELETE FROM entries WHERE root_id = ?1 AND (relative_path = ?2 OR relative_path LIKE ?3 ESCAPE '\\')",
+                params![root_id, dir_rel_path, prefix_pattern],
+            )
+            .map_err(map_sqlite_err)?;
+        tx.commit().map_err(map_sqlite_err)?;
+        Ok(affected)
+    }
+
+    /// Renames/moves an existing entry within `root_id`, preserving its ID and derived records
+    /// while updating path metadata and FTS5 filename/path tokens.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rename_entry_path(
+        &mut self,
+        root_id: i64,
+        old_rel_path: &str,
+        new_rel_path: &str,
+        new_path_bytes: &[u8],
+        new_parent_rel: &str,
+        new_name: &str,
+        new_ext: Option<&str>,
+    ) -> Result<Option<i64>, FindoraError> {
+        let tx = self.conn.transaction().map_err(map_sqlite_err)?;
+        let existing_id: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM entries WHERE root_id = ?1 AND relative_path = ?2",
+                params![root_id, old_rel_path],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(map_sqlite_err)?;
+
+        let Some(entry_id) = existing_id else {
+            return Ok(None);
+        };
+
+        // Remove any stale target row if overwriting an existing destination path.
+        tx.execute(
+            "DELETE FROM entries WHERE root_id = ?1 AND relative_path = ?2 AND id != ?3",
+            params![root_id, new_rel_path, entry_id],
+        )
+        .map_err(map_sqlite_err)?;
+
+        tx.execute(
+            "UPDATE entries
+             SET relative_path = ?1, path_bytes = ?2, parent_rel_path = ?3, name = ?4, extension = ?5
+             WHERE id = ?6 AND root_id = ?7",
+            params![
+                new_rel_path,
+                new_path_bytes,
+                new_parent_rel,
+                new_name,
+                new_ext,
+                entry_id,
+                root_id
+            ],
+        )
+        .map_err(map_sqlite_err)?;
+
+        tx.execute(
+            "DELETE FROM entries_fts WHERE rowid = ?1",
+            params![entry_id],
+        )
+        .map_err(map_sqlite_err)?;
+        tx.execute(
+            "INSERT INTO entries_fts(rowid, name, relative_path, content)
+             VALUES (?1, ?2, ?3, COALESCE((SELECT extracted_text FROM entry_contents WHERE entry_id = ?1), ''))",
+            params![entry_id, new_name, new_rel_path],
+        )
+        .map_err(map_sqlite_err)?;
+
+        tx.commit().map_err(map_sqlite_err)?;
+        Ok(Some(entry_id))
+    }
+
+    /// Recomputes `file_count` and `dir_count` on `roots` from `entries`.
+    pub fn refresh_root_counts(&mut self, root_id: i64) -> Result<(), FindoraError> {
+        let tx = self.conn.transaction().map_err(map_sqlite_err)?;
+        let files: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM entries WHERE root_id = ?1 AND entry_type = 'file'",
+                params![root_id],
+                |r| r.get(0),
+            )
+            .map_err(map_sqlite_err)?;
+        let dirs: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM entries WHERE root_id = ?1 AND entry_type = 'dir'",
+                params![root_id],
+                |r| r.get(0),
+            )
+            .map_err(map_sqlite_err)?;
+        tx.execute(
+            "UPDATE roots SET file_count = ?1, dir_count = ?2 WHERE id = ?3",
+            params![files, dirs, root_id],
+        )
+        .map_err(map_sqlite_err)?;
+        tx.commit().map_err(map_sqlite_err)?;
+        Ok(())
+    }
+
+    /// Marks `root_id` as needing reconciliation (e.g. after overflow or watcher restart).
+    pub fn mark_root_sync_issue(
+        &mut self,
+        root_id: i64,
+        needs_reconcile: bool,
+        overflow_increment: i64,
+        last_error: Option<&str>,
+    ) -> Result<(), FindoraError> {
+        self.conn
+            .execute(
+                "INSERT INTO root_sync_state (root_id, needs_reconcile, overflow_count, last_error)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(root_id) DO UPDATE SET
+                     needs_reconcile = excluded.needs_reconcile,
+                     overflow_count = root_sync_state.overflow_count + excluded.overflow_count,
+                     last_error = excluded.last_error",
+                params![
+                    root_id,
+                    i64::from(needs_reconcile),
+                    overflow_increment,
+                    last_error
+                ],
+            )
+            .map_err(map_sqlite_err)?;
+        Ok(())
+    }
+
+    /// Records a successful incremental sync or full reconciliation timestamp for `root_id`.
+    pub fn record_root_sync(
+        &mut self,
+        root_id: i64,
+        is_reconcile: bool,
+    ) -> Result<(), FindoraError> {
+        let now = now_unix_secs();
+        if is_reconcile {
+            self.conn
+                .execute(
+                    "INSERT INTO root_sync_state (root_id, last_sync_at, last_reconcile_at, needs_reconcile, last_error)
+                     VALUES (?1, ?2, ?2, 0, NULL)
+                     ON CONFLICT(root_id) DO UPDATE SET
+                         last_sync_at = excluded.last_sync_at,
+                         last_reconcile_at = excluded.last_reconcile_at,
+                         needs_reconcile = 0,
+                         last_error = NULL",
+                    params![root_id, now],
+                )
+                .map_err(map_sqlite_err)?;
+        } else {
+            self.conn
+                .execute(
+                    "INSERT INTO root_sync_state (root_id, last_sync_at, last_error)
+                     VALUES (?1, ?2, NULL)
+                     ON CONFLICT(root_id) DO UPDATE SET
+                         last_sync_at = excluded.last_sync_at,
+                         last_error = NULL",
+                    params![root_id, now],
+                )
+                .map_err(map_sqlite_err)?;
+        }
+        Ok(())
+    }
+
+    /// Returns `(last_sync_at, last_reconcile_at, needs_reconcile, overflow_count, last_error)`.
+    pub fn get_root_sync_state(&self, root_id: i64) -> Result<RootSyncStateRow, FindoraError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT last_sync_at, last_reconcile_at, needs_reconcile, overflow_count, last_error
+                 FROM root_sync_state WHERE root_id = ?1",
+                params![root_id],
+                |r| {
+                    Ok((
+                        r.get::<_, Option<i64>>(0)?,
+                        r.get::<_, Option<i64>>(1)?,
+                        r.get::<_, i64>(2)? != 0,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(map_sqlite_err)?;
+
+        Ok(row.unwrap_or((None, None, true, 0, None)))
+    }
 }
 
 fn escape_like(input: &str) -> String {
@@ -2031,7 +2354,7 @@ mod tests {
 
         let root_id = {
             let mut db = Storage::open(&db_path).expect("open db");
-            assert_eq!(db.schema_version().expect("version"), 4);
+            assert_eq!(db.schema_version().expect("version"), 5);
 
             let root = db
                 .add_root("/tmp/project_a", b"/tmp/project_a", "project_a")
@@ -2355,5 +2678,60 @@ mod tests {
             db.count_structured_for_root(r1.id).expect("cleared"),
             (0, 0, 0)
         );
+    }
+
+    #[test]
+    fn incremental_upsert_rename_subtree_delete_and_sync_state() {
+        let mut db = Storage::open_in_memory().expect("open");
+        let r1 = db.add_root("/tmp/r1", b"/tmp/r1", "r1").expect("r1");
+
+        let e1 = sample_entry("src/old.rs", "old.rs", EntryType::File);
+        let id1 = db
+            .upsert_single_entry(r1.id, &e1)
+            .expect("upsert")
+            .expect("id");
+        let renamed_id = db
+            .rename_entry_path(
+                r1.id,
+                "src/old.rs",
+                "src/new.rs",
+                b"/tmp/r1/src/new.rs",
+                "src",
+                "new.rs",
+                Some("rs"),
+            )
+            .expect("rename")
+            .expect("renamed id");
+        assert_eq!(id1, renamed_id);
+
+        let hits_old = db
+            .search_fts("\"old\"", &SearchFilters::default(), 10)
+            .expect("old");
+        assert!(hits_old.is_empty());
+        let hits_new = db
+            .search_fts("\"new\"", &SearchFilters::default(), 10)
+            .expect("new");
+        assert_eq!(hits_new.len(), 1);
+
+        let deleted = db
+            .delete_directory_subtree(r1.id, "src")
+            .expect("delete subtree");
+        assert_eq!(deleted, 1);
+        assert_eq!(db.count_entries_for_root(r1.id).expect("count"), 0);
+
+        db.mark_root_sync_issue(r1.id, true, 1, Some("IN_Q_OVERFLOW"))
+            .expect("mark");
+        let (_, _, needs_rec, overflows, err) = db.get_root_sync_state(r1.id).expect("sync state");
+        assert!(needs_rec);
+        assert_eq!(overflows, 1);
+        assert_eq!(err.as_deref(), Some("IN_Q_OVERFLOW"));
+
+        db.record_root_sync(r1.id, true).expect("record reconcile");
+        let (sync_at, rec_at, needs_rec2, _, err2) =
+            db.get_root_sync_state(r1.id).expect("sync state 2");
+        assert!(sync_at.is_some());
+        assert!(rec_at.is_some());
+        assert!(!needs_rec2);
+        assert!(err2.is_none());
     }
 }

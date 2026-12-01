@@ -25,6 +25,8 @@ export interface LauncherSettings {
   expected_model_sha256: string | null;
   embedding_batch_size: number;
   chunk_config: ChunkConfig;
+  monitoring_enabled: boolean;
+  debounce_ms: number;
 }
 
 export type RootStatus =
@@ -145,10 +147,29 @@ export interface EmbeddingIndexStats {
   pending_files: number;
 }
 
+export interface RootSyncStatus {
+  root_id: number;
+  watch_active: boolean;
+  watched_dirs: number;
+  pending_events: number;
+  processing_files: number;
+  overflow_count: number;
+  last_sync_at: number | null;
+  last_reconcile_at: number | null;
+  needs_reconcile: boolean;
+  last_error: string | null;
+}
+
+export interface SyncStatusPayload {
+  monitoring_enabled: boolean;
+  roots: RootSyncStatus[];
+}
+
 export interface LauncherStatePayload {
   settings: LauncherSettings;
   shortcut_status: ShortcutStatus;
   roots: RootSummary[];
   model_status: ModelStatus;
   embedding_stats: EmbeddingIndexStats;
+  sync_status: SyncStatusPayload;
 }

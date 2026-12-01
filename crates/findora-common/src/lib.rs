@@ -158,6 +158,8 @@ pub struct LauncherSettings {
     pub expected_model_sha256: Option<String>,
     pub embedding_batch_size: usize,
     pub chunk_config: ChunkConfig,
+    pub monitoring_enabled: bool,
+    pub debounce_ms: u64,
 }
 
 impl Default for LauncherSettings {
@@ -171,6 +173,8 @@ impl Default for LauncherSettings {
             expected_model_sha256: Some(DEFAULT_MODEL_ONNX_SHA256.to_string()),
             embedding_batch_size: 16,
             chunk_config: ChunkConfig::default(),
+            monitoring_enabled: true,
+            debounce_ms: 250,
         }
     }
 }
@@ -355,6 +359,28 @@ pub struct EmbeddingIndexStats {
     pub total_vectors: i64,
     pub embedded_files: i64,
     pub pending_files: i64,
+}
+
+/// Per-root filesystem watcher and synchronization state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RootSyncStatus {
+    pub root_id: i64,
+    pub watch_active: bool,
+    pub watched_dirs: usize,
+    pub pending_events: usize,
+    pub processing_files: usize,
+    pub overflow_count: i64,
+    pub last_sync_at: Option<i64>,
+    pub last_reconcile_at: Option<i64>,
+    pub needs_reconcile: bool,
+    pub last_error: Option<String>,
+}
+
+/// Global synchronization status snapshot exposed to the UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncStatusPayload {
+    pub monitoring_enabled: bool,
+    pub roots: Vec<RootSyncStatus>,
 }
 
 /// Resolves the default local model directory under XDG data directory.

@@ -8,6 +8,7 @@ members = [
     "crates/findora-parse",
     "crates/findora-search",
     "crates/findora-storage",
+    "crates/findora-sync",
     "src-tauri",
 ]
 exclude = [

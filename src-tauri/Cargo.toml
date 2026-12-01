@@ -17,6 +17,7 @@ findora-filesystem = { path = "../crates/findora-filesystem" }
 findora-parse = { path = "../crates/findora-parse" }
 findora-search = { path = "../crates/findora-search" }
 findora-storage = { path = "../crates/findora-storage" }
+findora-sync = { path = "../crates/findora-sync" }
 futures-util = "0.3"
 serde.workspace = true
 serde_json.workspace = true
