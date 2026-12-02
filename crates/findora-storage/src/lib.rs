@@ -2880,4 +2880,73 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].entry_id, id1);
     }
+
+    #[test]
+    fn migrates_v1_database_safely_to_v5_preserving_data() {
+        let dir = std::env::temp_dir().join("findora_v1_upgrade_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let db_path = dir.join("legacy.db");
+
+        // Create a V1 schema database manually
+        {
+            let conn = Connection::open(&db_path).expect("open raw");
+            conn.execute_batch(
+                "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at INTEGER NOT NULL);
+                 INSERT INTO schema_migrations (version, name, applied_at) VALUES (1, 'initial_roots_entries', 1700000000);
+                 CREATE TABLE roots (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    path TEXT NOT NULL UNIQUE,
+                    path_bytes BLOB NOT NULL,
+                    display_name TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'idle',
+                    paused INTEGER NOT NULL DEFAULT 0,
+                    last_scan_at INTEGER,
+                    file_count INTEGER NOT NULL DEFAULT 0,
+                    dir_count INTEGER NOT NULL DEFAULT 0,
+                    last_error TEXT,
+                    created_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE entries (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    root_id INTEGER NOT NULL REFERENCES roots(id) ON DELETE CASCADE,
+                    relative_path TEXT NOT NULL,
+                    path_bytes BLOB NOT NULL,
+                    parent_rel_path TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    extension TEXT,
+                    entry_type TEXT NOT NULL,
+                    size_bytes INTEGER NOT NULL,
+                    modified_ts INTEGER,
+                    created_ts INTEGER,
+                    inode INTEGER,
+                    device_id INTEGER,
+                    scan_gen INTEGER NOT NULL,
+                    UNIQUE(root_id, relative_path)
+                 );
+                 CREATE TABLE scan_jobs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    root_id INTEGER NOT NULL REFERENCES roots(id) ON DELETE CASCADE,
+                    started_at INTEGER NOT NULL,
+                    finished_at INTEGER,
+                    status TEXT NOT NULL,
+                    files_discovered INTEGER NOT NULL DEFAULT 0,
+                    dirs_discovered INTEGER NOT NULL DEFAULT 0,
+                    errors_count INTEGER NOT NULL DEFAULT 0,
+                    message TEXT
+                 );
+                 INSERT INTO roots (path, path_bytes, display_name, status, created_at) VALUES ('/tmp/legacy', X'2f746d702f6c6567616379', 'Legacy', 'completed', 1700000000);",
+            )
+            .expect("seed v1");
+        }
+
+        let upgraded = Storage::open(&db_path).expect("upgrade v1 -> v5");
+        assert_eq!(upgraded.schema_version().expect("version"), 5);
+        let roots = upgraded.list_roots().expect("roots preserved");
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0].display_name, "Legacy");
+        assert!(upgraded.verify_consistency().expect("clean").is_clean());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

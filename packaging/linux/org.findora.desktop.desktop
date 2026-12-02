@@ -1,0 +1,13 @@
+[Desktop Entry]
+Name=Findora
+GenericName=Local Semantic File Search
+Comment=Your filesystem, understood.
+Exec=findora-desktop
+Icon=findora
+Terminal=false
+Type=Application
+Categories=Utility;
+Keywords=search;semantic;files;launcher;offline;
+StartupNotify=true
+StartupWMClass=findora-desktop
+X-KDE-Wayland-Interfaces=org.freedesktop.portal.GlobalShortcuts
