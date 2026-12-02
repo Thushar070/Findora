@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-VERSION="${FINDORA_VERSION:-0.1.0}"
+VERSION="${FINDORA_VERSION:-0.1.1}"
 ARCH="${FINDORA_ARCH:-amd64}"
 PKG_NAME="findora"
 STAGE_DIR="$ROOT_DIR/target/release/bundle/deb/${PKG_NAME}_${VERSION}_${ARCH}"
@@ -10,11 +10,17 @@ OUT_DEB="$ROOT_DIR/target/release/bundle/deb/${PKG_NAME}_${VERSION}_${ARCH}.deb"
 
 cd "$ROOT_DIR"
 
-echo "[1/5] Building frontend production bundle..."
-(cd frontend && npm run build)
+echo "[1/6] Building fresh frontend production bundle..."
+rm -rf "$ROOT_DIR/frontend/dist"
+(cd frontend && npm run typecheck && npm run build)
 
-echo "[2/5] Building findora-desktop release binary..."
-cargo build --release -p findora-desktop
+if [[ ! -f "$ROOT_DIR/frontend/dist/index.html" ]]; then
+  echo "error: frontend/dist/index.html missing after production build" >&2
+  exit 1
+fi
+
+echo "[2/6] Building findora-desktop release binary with custom-protocol..."
+cargo build --release -p findora-desktop --features custom-protocol
 
 BIN_PATH="$ROOT_DIR/target/release/findora-desktop"
 if [[ ! -x "$BIN_PATH" ]]; then
@@ -22,10 +28,18 @@ if [[ ! -x "$BIN_PATH" ]]; then
   exit 1
 fi
 
-echo "[3/5] Validating .desktop entry..."
-desktop-file-validate "$ROOT_DIR/packaging/linux/org.findora.desktop.desktop"
+echo "[3/6] Verifying production binary does not embed localhost devUrl..."
+if command -v strings >/dev/null 2>&1; then
+  if strings "$BIN_PATH" | grep -q "http://localhost:1420"; then
+    echo "error: release binary still references http://localhost:1420!" >&2
+    exit 1
+  fi
+fi
 
-echo "[4/5] Staging Debian package tree..."
+echo "[4/6] Validating .desktop entry..."
+desktop-file-validate "$ROOT_DIR/packaging/linux/findora.desktop"
+
+echo "[5/6] Staging Debian package tree..."
 rm -rf "$STAGE_DIR"
 mkdir -p \
   "$STAGE_DIR/DEBIAN" \
@@ -38,8 +52,8 @@ mkdir -p \
   "$STAGE_DIR/usr/share/icons/hicolor/scalable/apps"
 
 install -m 0755 "$BIN_PATH" "$STAGE_DIR/usr/bin/findora-desktop"
-install -m 0644 "$ROOT_DIR/packaging/linux/org.findora.desktop.desktop" \
-  "$STAGE_DIR/usr/share/applications/org.findora.desktop.desktop"
+install -m 0644 "$ROOT_DIR/packaging/linux/findora.desktop" \
+  "$STAGE_DIR/usr/share/applications/findora.desktop"
 install -m 0644 "$ROOT_DIR/src-tauri/icons/32x32.png" \
   "$STAGE_DIR/usr/share/icons/hicolor/32x32/apps/findora.png"
 install -m 0644 "$ROOT_DIR/src-tauri/icons/128x128.png" \
@@ -68,6 +82,6 @@ Description: Your filesystem, understood.
  Local embedding models (BAAI/bge-small-en-v1.5) are imported separately.
 EOF
 
-echo "[5/5] Building .deb archive..."
+echo "[6/6] Building .deb archive..."
 dpkg-deb --root-owner-group --build "$STAGE_DIR" "$OUT_DEB"
 echo "Built package: $OUT_DEB ($(du -h "$OUT_DEB" | awk '{print $1}'))"

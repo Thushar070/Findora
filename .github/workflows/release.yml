@@ -27,7 +27,8 @@ jobs:
             pkg-config \
             patchelf \
             desktop-file-utils \
-            dpkg
+            dpkg \
+            xvfb
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -61,10 +62,11 @@ jobs:
       - name: Build Linux .deb Release Candidate
         run: ./packaging/linux/build-deb.sh
 
-      - name: Inspect .deb Package
+      - name: Inspect & Smoke Test .deb Package
         run: |
           dpkg-deb -I target/release/bundle/deb/findora_*.deb
           dpkg-deb -c target/release/bundle/deb/findora_*.deb
+          ./packaging/linux/smoke-test-deb.sh
 
       - name: Upload .deb Release Candidate Artifact
         uses: actions/upload-artifact@v4

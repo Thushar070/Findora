@@ -5,7 +5,7 @@
 
 Findora is a fully offline, local-first semantic filesystem search and navigation application for Linux (primary target: **Kali Linux Rolling, KDE Plasma 6, Wayland, x86_64**).
 
-## Current Status: Release Candidate v0.1.0 (Phase 9 Complete)
+## Current Status: Release Candidate v0.1.1 (Phase 9 Complete)
 
 - **Phases 0–8:** Global launcher shell with single-instance Unix socket (`--activate`), XDG Desktop Portal `GlobalShortcuts` (`Ctrl+Shift+Space`), user-selected roots (`crates/findora-filesystem`), SQLite + FTS5 + `sqlite-vec` (`crates/findora-storage`), plain/PDF/DOCX extraction (`crates/findora-extract`), local `BAAI/bge-small-en-v1.5` ONNX embeddings (`crates/findora-embeddings`), Tree-sitter AST & document structure parsing (`crates/findora-parse`), hybrid RRF search (`crates/findora-search`), live `inotify` incremental sync (`crates/findora-sync`), keyboard-first UI (`Ctrl+K` action menu, light/dark/system themes), and consistency/security hardening.
 - **Phase 9:** Production release binary, `.deb` packaging (`packaging/linux/build-deb.sh`), Freedesktop `.desktop` entry & hicolor SVG/PNG icons, XDG data separation, and CI release-candidate workflow.
@@ -19,7 +19,10 @@ Findora is a fully offline, local-first semantic filesystem search and navigatio
 ./packaging/linux/build-deb.sh
 
 # Install the generated package
-sudo apt install ./target/release/bundle/deb/findora_0.1.0_amd64.deb
+sudo apt install ./target/release/bundle/deb/findora_0.1.1_amd64.deb
+
+# Launch from KDE Application Menu or via desktop ID:
+gtk-launch findora
 ```
 
 Runtime dependencies: `libwebkit2gtk-4.1-0`, `libgtk-3-0`, `xdg-desktop-portal`, `xdg-utils`.
@@ -64,6 +67,6 @@ cargo fmt --check
 cargo check --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo build --release -p findora-desktop
+cargo build --release -p findora-desktop --features custom-protocol
 cd frontend && npm ci && npm run typecheck && npm run build
 ```
