@@ -12,7 +12,7 @@ use findora_common::{
     ChunkConfig, DEFAULT_MODEL_DIMS, DEFAULT_MODEL_ID, EmbeddingIndexStats, ExtractionConfig,
     LauncherSettings, ModelStatus, RootSummary, SearchFilters, SearchMode, SearchResponse,
     ShortcutStatus, SyncStatusPayload, default_database_path, default_settings_path, load_settings,
-    save_settings, validate_shortcut_trigger,
+    redact_path_for_diagnostics, save_settings, validate_shortcut_trigger,
 };
 use findora_filesystem::validate_root_candidate;
 use findora_search::execute_hybrid_search;
@@ -196,9 +196,12 @@ fn show_launcher(app: AppHandle) {
 #[tauri::command]
 fn update_settings(
     state: State<'_, Arc<AppState>>,
-    new_settings: LauncherSettings,
+    mut new_settings: LauncherSettings,
 ) -> Result<LauncherSettings, String> {
     validate_shortcut_trigger(&new_settings.shortcut).map_err(|e| e.to_string())?;
+    new_settings.search_result_limit = new_settings.search_result_limit.clamp(5, 100);
+    new_settings.debounce_ms = new_settings.debounce_ms.clamp(50, 5_000);
+    new_settings.embedding_batch_size = new_settings.embedding_batch_size.clamp(1, 128);
 
     let mut guard = state
         .settings
@@ -654,6 +657,118 @@ fn copy_result_path(state: State<'_, Arc<AppState>>, path: String) -> Result<Str
     Ok(canonical.to_string_lossy().into_owned())
 }
 
+#[tauri::command]
+fn open_terminal_path(state: State<'_, Arc<AppState>>, path: String) -> Result<(), String> {
+    let db = state
+        .storage
+        .lock()
+        .map_err(|_| "storage lock poisoned".to_string())?;
+    actions::open_terminal_in_folder(&db, &path)
+}
+
+#[tauri::command]
+fn get_relative_result_path(
+    state: State<'_, Arc<AppState>>,
+    path: String,
+) -> Result<String, String> {
+    let db = state
+        .storage
+        .lock()
+        .map_err(|_| "storage lock poisoned".to_string())?;
+    actions::compute_relative_path(&db, &path)
+}
+
+#[tauri::command]
+fn resize_launcher_window(window: WebviewWindow, expanded: bool) -> Result<(), String> {
+    let (width, height) = if expanded {
+        (780.0, 580.0)
+    } else {
+        (680.0, 440.0)
+    };
+    window
+        .set_size(tauri::Size::Logical(tauri::LogicalSize::new(width, height)))
+        .map_err(|e| format!("failed to resize launcher window: {e}"))
+}
+
+#[tauri::command]
+fn export_diagnostics(state: State<'_, Arc<AppState>>) -> Result<String, String> {
+    let settings = state
+        .settings
+        .lock()
+        .map_err(|_| "settings lock poisoned".to_string())?
+        .clone();
+    let shortcut_status = state
+        .shortcut_status
+        .lock()
+        .map_err(|_| "shortcut status lock poisoned".to_string())?
+        .clone();
+    let model_status = state
+        .model
+        .lock()
+        .map_err(|_| "model lock poisoned".to_string())?
+        .status();
+    let sync_status = build_sync_status(&state, settings.monitoring_enabled)?;
+    let (roots, embedding_stats) = {
+        let db = state
+            .storage
+            .lock()
+            .map_err(|_| "storage lock poisoned".to_string())?;
+        let roots = db.list_roots().map_err(|e| e.to_string())?;
+        let stats = db
+            .embedding_index_stats(DEFAULT_MODEL_ID, DEFAULT_MODEL_DIMS)
+            .map_err(|e| e.to_string())?;
+        (roots, stats)
+    };
+    let home = std::env::var("HOME").ok();
+    let home_ref = home.as_deref();
+
+    let redacted_roots: Vec<serde_json::Value> = roots
+        .iter()
+        .map(|r| {
+            let sync = sync_status.roots.iter().find(|s| s.root_id == r.id);
+            serde_json::json!({
+                "root_id": r.id,
+                "display_name": r.display_name,
+                "redacted_path": redact_path_for_diagnostics(&r.path, home_ref),
+                "status": r.status,
+                "paused": r.paused,
+                "file_count": r.file_count,
+                "dir_count": r.dir_count,
+                "watch_active": sync.map(|s| s.watch_active).unwrap_or(false),
+                "watched_dirs": sync.map(|s| s.watched_dirs).unwrap_or(0),
+                "overflow_count": sync.map(|s| s.overflow_count).unwrap_or(0),
+                "needs_reconcile": sync.map(|s| s.needs_reconcile).unwrap_or(false),
+            })
+        })
+        .collect();
+
+    let report = serde_json::json!({
+        "app_version": env!("CARGO_PKG_VERSION"),
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "session_type": std::env::var("XDG_SESSION_TYPE").unwrap_or_else(|_| "unknown".to_string()),
+        "desktop": std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_else(|_| "unknown".to_string()),
+        "shortcut_status": shortcut_status,
+        "monitoring_enabled": settings.monitoring_enabled,
+        "debounce_ms": settings.debounce_ms,
+        "default_search_mode": settings.default_search_mode,
+        "search_result_limit": settings.search_result_limit,
+        "hide_after_open": settings.hide_after_open,
+        "theme": settings.theme,
+        "model": {
+            "installed": model_status.installed,
+            "loaded": model_status.loaded,
+            "verified": model_status.verified,
+            "model_id": model_status.model_id,
+            "dimensions": model_status.dimensions,
+            "redacted_dir": redact_path_for_diagnostics(&model_status.model_dir, home_ref),
+        },
+        "embedding_stats": embedding_stats,
+        "roots": redacted_roots,
+    });
+    serde_json::to_string_pretty(&report).map_err(|e| e.to_string())
+}
+
 fn present_main_window(app: &AppHandle) {
     let Some(window) = app.get_webview_window("main") else {
         eprintln!("[findora] main window not found during activation");
@@ -760,6 +875,10 @@ fn main() {
             reveal_result_path,
             open_result_folder,
             copy_result_path,
+            open_terminal_path,
+            get_relative_result_path,
+            resize_launcher_window,
+            export_diagnostics,
             get_model_status,
             reload_model,
             unload_model,

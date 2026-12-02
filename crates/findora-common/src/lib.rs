@@ -146,6 +146,16 @@ impl Default for ChunkConfig {
     }
 }
 
+/// UI color theme preference.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemePreference {
+    #[default]
+    System,
+    Dark,
+    Light,
+}
+
 /// Persisted launcher settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -153,6 +163,11 @@ pub struct LauncherSettings {
     pub shortcut: String,
     pub start_hidden: bool,
     pub hide_on_blur: bool,
+    pub hide_after_open: bool,
+    pub default_search_mode: SearchMode,
+    pub search_result_limit: usize,
+    pub theme: ThemePreference,
+    pub onboarding_completed: bool,
     pub exclusions: ExclusionConfig,
     pub model_dir: Option<String>,
     pub expected_model_sha256: Option<String>,
@@ -168,6 +183,11 @@ impl Default for LauncherSettings {
             shortcut: DEFAULT_SHORTCUT_TRIGGER.to_string(),
             start_hidden: false,
             hide_on_blur: false,
+            hide_after_open: true,
+            default_search_mode: SearchMode::Hybrid,
+            search_result_limit: 25,
+            theme: ThemePreference::System,
+            onboarding_completed: false,
             exclusions: ExclusionConfig::default(),
             model_dir: None,
             expected_model_sha256: Some(DEFAULT_MODEL_ONNX_SHA256.to_string()),
@@ -546,6 +566,33 @@ pub fn save_settings(path: &Path, settings: &LauncherSettings) -> Result<(), Fin
     Ok(())
 }
 
+/// Redacts a local filesystem path for safe diagnostic export (keeps only root type + leaf name).
+#[must_use]
+pub fn redact_path_for_diagnostics(raw_path: &str, home_dir: Option<&str>) -> String {
+    let trimmed = raw_path.trim_end_matches('/');
+    if let Some(home) = home_dir.map(|h| h.trim_end_matches('/'))
+        && !home.is_empty()
+    {
+        if trimmed == home {
+            return "<HOME>".to_string();
+        }
+        if let Some(rest) = trimmed.strip_prefix(home)
+            && rest.starts_with('/')
+        {
+            let leaf = Path::new(trimmed)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("root");
+            return format!("<HOME>/.../{leaf}");
+        }
+    }
+    let leaf = Path::new(trimmed)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("root");
+    format!("<PATH>/.../{leaf}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -598,5 +645,32 @@ mod tests {
         assert_eq!(loaded, custom);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_deserialize_legacy_json_uses_phase7_defaults() {
+        let legacy_json = r#"{"shortcut":"ALT+space","start_hidden":true,"hide_on_blur":false}"#;
+        let parsed: LauncherSettings = serde_json::from_str(legacy_json).expect("legacy json");
+        assert!(parsed.hide_after_open);
+        assert_eq!(parsed.default_search_mode, SearchMode::Hybrid);
+        assert_eq!(parsed.search_result_limit, 25);
+        assert_eq!(parsed.theme, ThemePreference::System);
+        assert!(!parsed.onboarding_completed);
+    }
+
+    #[test]
+    fn redact_path_masks_home_and_non_home_segments() {
+        assert_eq!(
+            redact_path_for_diagnostics("/home/alice/Projects/Findora", Some("/home/alice")),
+            "<HOME>/.../Findora"
+        );
+        assert_eq!(
+            redact_path_for_diagnostics("/home/alice", Some("/home/alice")),
+            "<HOME>"
+        );
+        assert_eq!(
+            redact_path_for_diagnostics("/mnt/data/secret/project", Some("/home/alice")),
+            "<PATH>/.../project"
+        );
     }
 }

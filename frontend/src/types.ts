@@ -16,10 +16,17 @@ export interface ChunkConfig {
   min_chunk_chars: number;
 }
 
+export type ThemePreference = "system" | "dark" | "light";
+
 export interface LauncherSettings {
   shortcut: string;
   start_hidden: boolean;
   hide_on_blur: boolean;
+  hide_after_open: boolean;
+  default_search_mode: SearchMode;
+  search_result_limit: number;
+  theme: ThemePreference;
+  onboarding_completed: boolean;
   exclusions: ExclusionConfig;
   model_dir: string | null;
   expected_model_sha256: string | null;

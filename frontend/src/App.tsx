@@ -25,12 +25,18 @@ import type {
   SearchResult,
   ShortcutStatus,
   SyncStatusPayload,
+  ThemePreference,
 } from "./types";
 
 const DEFAULT_SETTINGS: LauncherSettings = {
   shortcut: "CTRL+SHIFT+space",
   start_hidden: false,
   hide_on_blur: false,
+  hide_after_open: true,
+  default_search_mode: "hybrid",
+  search_result_limit: 25,
+  theme: "system",
+  onboarding_completed: false,
   exclusions: {
     excluded_dirs: [
       ".git",
@@ -72,12 +78,26 @@ const EMPTY_FILTERS: SearchFilters = {
 };
 
 type ViewMode = "launcher" | "folders" | "settings";
+type SettingsTab =
+  | "general"
+  | "search"
+  | "ai"
+  | "exclusions"
+  | "monitoring"
+  | "about";
 
 interface QuickAction {
   id: string;
   label: string;
   hint: string;
   run: () => void;
+}
+
+interface ResultActionItem {
+  id: string;
+  label: string;
+  hint: string;
+  run: (item: SearchResult) => void;
 }
 
 function formatTimestamp(ts: number | null): string {
@@ -174,6 +194,11 @@ export function App() {
     monitoring_enabled: true,
     roots: [],
   });
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>("general");
+  const [actionMenuOpen, setActionMenuOpen] = useState(false);
+  const [actionMenuIndex, setActionMenuIndex] = useState(0);
+  const [diagnosticsJson, setDiagnosticsJson] = useState<string | null>(null);
+  const resultRefs = useRef<(HTMLLIElement | null)[]>([]);
   const [feedback, setFeedback] = useState<string | null>(null);
 
   const hasActiveSearch =
@@ -246,26 +271,73 @@ export function App() {
       });
   }, [addRootByPath]);
 
-  const handleOpenResult = useCallback((path: string) => {
-    setActionFeedback(null);
-    void invoke("open_result_path", { path }).catch((err: unknown) => {
-      setActionFeedback(String(err));
-    });
-  }, []);
+  const handleOpenResult = useCallback(
+    (path: string) => {
+      setActionFeedback(null);
+      void invoke("open_result_path", { path })
+        .then(() => {
+          setActionMenuOpen(false);
+          if (settings.hide_after_open) {
+            hideLauncher();
+          }
+        })
+        .catch((err: unknown) => {
+          setActionFeedback(String(err));
+        });
+    },
+    [hideLauncher, settings.hide_after_open]
+  );
 
-  const handleRevealResult = useCallback((path: string) => {
-    setActionFeedback(null);
-    void invoke("reveal_result_path", { path }).catch((err: unknown) => {
-      setActionFeedback(String(err));
-    });
-  }, []);
+  const handleRevealResult = useCallback(
+    (path: string) => {
+      setActionFeedback(null);
+      void invoke("reveal_result_path", { path })
+        .then(() => {
+          setActionMenuOpen(false);
+          if (settings.hide_after_open) {
+            hideLauncher();
+          }
+        })
+        .catch((err: unknown) => {
+          setActionFeedback(String(err));
+        });
+    },
+    [hideLauncher, settings.hide_after_open]
+  );
 
-  const handleOpenFolder = useCallback((path: string) => {
-    setActionFeedback(null);
-    void invoke("open_result_folder", { path }).catch((err: unknown) => {
-      setActionFeedback(String(err));
-    });
-  }, []);
+  const handleOpenFolder = useCallback(
+    (path: string) => {
+      setActionFeedback(null);
+      void invoke("open_result_folder", { path })
+        .then(() => {
+          setActionMenuOpen(false);
+          if (settings.hide_after_open) {
+            hideLauncher();
+          }
+        })
+        .catch((err: unknown) => {
+          setActionFeedback(String(err));
+        });
+    },
+    [hideLauncher, settings.hide_after_open]
+  );
+
+  const handleOpenTerminal = useCallback(
+    (path: string) => {
+      setActionFeedback(null);
+      void invoke("open_terminal_path", { path })
+        .then(() => {
+          setActionMenuOpen(false);
+          if (settings.hide_after_open) {
+            hideLauncher();
+          }
+        })
+        .catch((err: unknown) => {
+          setActionFeedback(String(err));
+        });
+    },
+    [hideLauncher, settings.hide_after_open]
+  );
 
   const handleCopyPath = useCallback((path: string) => {
     setActionFeedback(null);
@@ -274,12 +346,90 @@ export function App() {
         if (navigator.clipboard) {
           await navigator.clipboard.writeText(validated);
         }
-        setActionFeedback(`Copied: ${validated}`);
+        setActionMenuOpen(false);
+        setActionFeedback(`Copied path: ${validated}`);
       })
       .catch((err: unknown) => {
         setActionFeedback(String(err));
       });
   }, []);
+
+  const handleCopyRelativePath = useCallback((path: string) => {
+    setActionFeedback(null);
+    void invoke<string>("get_relative_result_path", { path })
+      .then(async (rel) => {
+        if (navigator.clipboard) {
+          await navigator.clipboard.writeText(rel);
+        }
+        setActionMenuOpen(false);
+        setActionFeedback(`Copied relative path: ${rel}`);
+      })
+      .catch((err: unknown) => {
+        setActionFeedback(String(err));
+      });
+  }, []);
+
+  const resultActions: ResultActionItem[] = useMemo(
+    () => [
+      {
+        id: "open",
+        label: "Open File / Folder",
+        hint: "Enter",
+        run: (item) => handleOpenResult(item.absolute_path),
+      },
+      {
+        id: "reveal",
+        label: "Reveal in File Manager",
+        hint: "Ctrl+Enter",
+        run: (item) => handleRevealResult(item.absolute_path),
+      },
+      {
+        id: "folder",
+        label: "Open Containing Folder",
+        hint: "Folder",
+        run: (item) => handleOpenFolder(item.absolute_path),
+      },
+      {
+        id: "terminal",
+        label: "Open Terminal Here",
+        hint: "Ctrl+T",
+        run: (item) => handleOpenTerminal(item.absolute_path),
+      },
+      {
+        id: "copy-abs",
+        label: "Copy Absolute Path",
+        hint: "Ctrl+Shift+C",
+        run: (item) => handleCopyPath(item.absolute_path),
+      },
+      {
+        id: "copy-rel",
+        label: "Copy Relative Path",
+        hint: "Ctrl+Alt+C",
+        run: (item) => handleCopyRelativePath(item.absolute_path),
+      },
+    ],
+    [
+      handleCopyPath,
+      handleCopyRelativePath,
+      handleOpenFolder,
+      handleOpenResult,
+      handleOpenTerminal,
+      handleRevealResult,
+    ]
+  );
+
+  const persistPartialSettings = useCallback(
+    (patch: Partial<LauncherSettings>) => {
+      const next = { ...settings, ...patch };
+      void invoke<LauncherSettings>("update_settings", { newSettings: next })
+        .then((saved) => {
+          setSettings(saved);
+          setDraftSettings(saved);
+        })
+        .catch(() => {});
+    },
+    [settings]
+  );
 
   const quickActions: QuickAction[] = useMemo(
     () => [
@@ -322,6 +472,7 @@ export function App() {
       .then((payload) => {
         setSettings(payload.settings);
         setDraftSettings(payload.settings);
+        setSearchMode(payload.settings.default_search_mode);
         setShortcutStatus(payload.shortcut_status);
         setRoots(payload.roots);
         setModelStatus(payload.model_status);
@@ -420,11 +571,30 @@ export function App() {
   }, [focusSearch, refreshEmbStats, refreshRoots]);
 
   useEffect(() => {
+    if (settings.theme === "system") {
+      delete document.documentElement.dataset.theme;
+    } else {
+      document.documentElement.dataset.theme = settings.theme;
+    }
+  }, [settings.theme]);
+
+  useEffect(() => {
+    void invoke("resize_launcher_window", {
+      expanded: view !== "launcher",
+    }).catch(() => {});
+  }, [view]);
+
+  useEffect(() => {
+    resultRefs.current[selectedIndex]?.scrollIntoView({ block: "nearest" });
+  }, [selectedIndex, searchResults.length]);
+
+  useEffect(() => {
     if (view !== "launcher" || !hasActiveSearch) {
       setSearchResults([]);
       setSearchMeta(null);
       setSearching(false);
       setSearchError(null);
+      setActionMenuOpen(false);
       return;
     }
 
@@ -435,7 +605,7 @@ export function App() {
         query,
         filters,
         mode: searchMode,
-        limit: 50,
+        limit: settings.search_result_limit || 25,
       })
         .then((resp) => {
           setSearchResults(resp.results);
@@ -444,6 +614,7 @@ export function App() {
             ms: resp.query_time_ms,
           });
           setSelectedIndex(0);
+          setActionMenuOpen(false);
         })
         .catch((err: unknown) => {
           setSearchError(String(err));
@@ -455,12 +626,20 @@ export function App() {
     }, 120);
 
     return () => window.clearTimeout(timer);
-  }, [filters, hasActiveSearch, query, searchMode, view]);
+  }, [
+    filters,
+    hasActiveSearch,
+    query,
+    searchMode,
+    settings.search_result_limit,
+    view,
+  ]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.ctrlKey && event.key === ",") {
         event.preventDefault();
+        setActionMenuOpen(false);
         setView((prev) => {
           if (prev !== "settings") {
             setDraftSettings(settings);
@@ -473,9 +652,26 @@ export function App() {
         return;
       }
 
+      if (event.ctrlKey && event.shiftKey && event.key.toLowerCase() === "f") {
+        event.preventDefault();
+        setActionMenuOpen(false);
+        setView((prev) => {
+          if (prev !== "folders") {
+            refreshSyncStatus();
+            return "folders";
+          }
+          focusSearch();
+          return "launcher";
+        });
+        return;
+      }
+
       if (event.key === "Escape") {
         event.preventDefault();
-        if (view !== "launcher") {
+        if (actionMenuOpen) {
+          setActionMenuOpen(false);
+          focusSearch();
+        } else if (view !== "launcher") {
           setView("launcher");
           focusSearch();
         } else if (hasActiveSearch) {
@@ -493,6 +689,61 @@ export function App() {
         return;
       }
 
+      const activeHit = hasActiveSearch ? searchResults[selectedIndex] : null;
+
+      if (
+        activeHit &&
+        ((event.ctrlKey && event.key.toLowerCase() === "k") ||
+          (event.shiftKey && event.key === "Enter") ||
+          event.key === "F10")
+      ) {
+        event.preventDefault();
+        setActionMenuIndex(0);
+        setActionMenuOpen((prev) => !prev);
+        return;
+      }
+
+      if (actionMenuOpen && activeHit) {
+        if (event.key === "ArrowDown") {
+          event.preventDefault();
+          setActionMenuIndex((prev) => (prev + 1) % resultActions.length);
+          return;
+        }
+        if (event.key === "ArrowUp") {
+          event.preventDefault();
+          setActionMenuIndex(
+            (prev) => (prev - 1 + resultActions.length) % resultActions.length
+          );
+          return;
+        }
+        if (event.key === "Enter") {
+          event.preventDefault();
+          resultActions[actionMenuIndex]?.run(activeHit);
+          return;
+        }
+      }
+
+      if (activeHit && event.ctrlKey && !event.shiftKey && event.key === "Enter") {
+        event.preventDefault();
+        handleRevealResult(activeHit.absolute_path);
+        return;
+      }
+      if (activeHit && event.ctrlKey && !event.shiftKey && event.key.toLowerCase() === "t") {
+        event.preventDefault();
+        handleOpenTerminal(activeHit.absolute_path);
+        return;
+      }
+      if (activeHit && event.ctrlKey && event.shiftKey && event.key.toLowerCase() === "c") {
+        event.preventDefault();
+        handleCopyPath(activeHit.absolute_path);
+        return;
+      }
+      if (activeHit && event.ctrlKey && event.altKey && event.key.toLowerCase() === "c") {
+        event.preventDefault();
+        handleCopyRelativePath(activeHit.absolute_path);
+        return;
+      }
+
       const listLen = hasActiveSearch
         ? searchResults.length
         : quickActions.length;
@@ -507,13 +758,10 @@ export function App() {
         event.preventDefault();
         setSelectedIndex((prev) => (prev - 1 + listLen) % listLen);
       } else if (event.key === "Enter") {
-        if (hasActiveSearch) {
-          const hit = searchResults[selectedIndex];
-          if (hit) {
-            event.preventDefault();
-            handleOpenResult(hit.absolute_path);
-          }
-        } else {
+        if (hasActiveSearch && activeHit) {
+          event.preventDefault();
+          handleOpenResult(activeHit.absolute_path);
+        } else if (!hasActiveSearch) {
           event.preventDefault();
           quickActions[selectedIndex]?.run();
         }
@@ -523,12 +771,20 @@ export function App() {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
+    actionMenuIndex,
+    actionMenuOpen,
     focusSearch,
+    handleCopyPath,
+    handleCopyRelativePath,
     handleOpenResult,
+    handleOpenTerminal,
+    handleRevealResult,
     hasActiveSearch,
     hideLauncher,
     quickActions,
     refreshEmbStats,
+    refreshSyncStatus,
+    resultActions,
     searchResults,
     selectedIndex,
     settings,
@@ -691,16 +947,34 @@ export function App() {
         {view === "launcher" ? (
           <>
             {actionFeedback ? (
-              <div className="notice-box">{actionFeedback}</div>
+              <div className="notice-box" role="status" aria-live="polite">
+                {actionFeedback}
+              </div>
             ) : null}
 
             {searchError ? (
-              <div className="notice-box error">{searchError}</div>
+              <div className="notice-box error" role="alert">
+                {searchError}
+              </div>
             ) : null}
 
             {hasActiveSearch ? (
-              searching && searchResults.length === 0 ? (
-                <div className="notice-box">Searching local index…</div>
+              roots.length === 0 ? (
+                <div className="notice-box">
+                  <strong>No indexed folders yet.</strong> Add a folder in{" "}
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    onClick={() => setView("folders")}
+                  >
+                    Folders
+                  </button>{" "}
+                  so Findora can search your files offline.
+                </div>
+              ) : searching && searchResults.length === 0 ? (
+                <div className="notice-box" role="status" aria-live="polite">
+                  Searching local index…
+                </div>
               ) : searchResults.length === 0 ? (
                 <div className="notice-box">
                   No matching files or content found for{" "}
@@ -708,85 +982,221 @@ export function App() {
                   {modelStatus && !modelStatus.loaded
                     ? " (Semantic search unavailable: local model not loaded; using keyword/metadata search.)"
                     : ""}
+                  {roots.some((r) => r.status === "scanning")
+                    ? " Indexing is currently in progress."
+                    : ""}
                 </div>
               ) : (
-                <ul className="result-list" aria-label="Search results">
-                  {searchResults.map((item, idx) => (
-                    <li
-                      key={item.entry_id}
-                      className={`result-card${idx === selectedIndex ? " selected" : ""}`}
-                      onClick={() => setSelectedIndex(idx)}
-                      onDoubleClick={() => handleOpenResult(item.absolute_path)}
-                    >
-                      <div className="result-top">
-                        <span className="result-name">{item.name}</span>
-                        <span className={`badge ${item.match_category}`}>
-                          {formatCategory(item.match_category)}
-                        </span>
-                      </div>
-                      <div className="result-path">
-                        {item.root_name}/{item.relative_path} •{" "}
-                        {formatBytes(item.size_bytes)}
-                      </div>
-                      {item.structured ? (
-                        <div className="result-structured">
-                          {item.structured.symbol_name
-                            ? `${item.structured.language ?? "code"} • ${item.structured.symbol_kind ?? "symbol"} ${item.structured.symbol_name}${item.structured.start_line ? ` (L${item.structured.start_line}–L${item.structured.end_line ?? item.structured.start_line})` : ""}`
-                            : item.structured.section_heading
-                              ? `${item.structured.page_number ? `Page ${item.structured.page_number} • ` : ""}Section: ${item.structured.section_heading}`
-                              : null}
+                <>
+                  <ul
+                    className="result-list"
+                    role="listbox"
+                    aria-label="Search results"
+                  >
+                    {searchResults.map((item, idx) => (
+                      <li
+                        key={item.entry_id}
+                        ref={(el) => {
+                          resultRefs.current[idx] = el;
+                        }}
+                        role="option"
+                        aria-selected={idx === selectedIndex}
+                        className={`result-card${idx === selectedIndex ? " selected" : ""}`}
+                        onClick={() => {
+                          setSelectedIndex(idx);
+                          setActionMenuOpen(false);
+                        }}
+                        onDoubleClick={() =>
+                          handleOpenResult(item.absolute_path)
+                        }
+                      >
+                        <div className="result-top">
+                          <div className="result-title-group">
+                            <span className={`kind-pill ${item.entry_type}`}>
+                              {item.entry_type === "directory"
+                                ? "Folder"
+                                : item.extension
+                                  ? `.${item.extension}`
+                                  : "File"}
+                            </span>
+                            <span className="result-name">{item.name}</span>
+                          </div>
+                          <div className="result-badges">
+                            {item.structured?.symbol_name ? (
+                              <span className="kind-pill">Symbol</span>
+                            ) : item.structured?.section_heading ? (
+                              <span className="kind-pill">Section</span>
+                            ) : null}
+                            <span className={`badge ${item.match_category}`}>
+                              {formatCategory(item.match_category)}
+                            </span>
+                          </div>
                         </div>
-                      ) : null}
-                      {item.snippet ? (
-                        <div className="result-snippet">
-                          {renderHighlightedSnippet(item.snippet)}
+                        <div className="result-path">
+                          {item.root_name}/{item.relative_path} •{" "}
+                          {formatBytes(item.size_bytes)}
                         </div>
-                      ) : null}
-                      <div className="result-bottom">
-                        <span>{item.match_reason}</span>
-                        <div
-                          className="result-actions"
-                          onClick={(e) => e.stopPropagation()}
-                        >
-                          <button
-                            type="button"
-                            className="icon-btn"
-                            onClick={() => handleOpenResult(item.absolute_path)}
+                        {item.structured ? (
+                          <div className="result-structured">
+                            {item.structured.symbol_name
+                              ? `${item.structured.language ?? "code"} • ${item.structured.symbol_kind ?? "symbol"} ${item.structured.symbol_name}${item.structured.start_line ? ` (L${item.structured.start_line}–L${item.structured.end_line ?? item.structured.start_line})` : ""}`
+                              : item.structured.section_heading
+                                ? `${item.structured.page_number ? `Page ${item.structured.page_number} • ` : ""}Section: ${item.structured.section_heading}`
+                                : null}
+                          </div>
+                        ) : null}
+                        {item.snippet ? (
+                          <div className="result-snippet">
+                            {renderHighlightedSnippet(item.snippet)}
+                          </div>
+                        ) : null}
+                        <div className="result-bottom">
+                          <span>{item.match_reason}</span>
+                          <div
+                            className="result-actions"
+                            onClick={(e) => e.stopPropagation()}
                           >
-                            Open
-                          </button>
+                            <button
+                              type="button"
+                              className="icon-btn"
+                              onClick={() =>
+                                handleOpenResult(item.absolute_path)
+                              }
+                            >
+                              Open
+                            </button>
+                            <button
+                              type="button"
+                              className="icon-btn"
+                              onClick={() =>
+                                handleRevealResult(item.absolute_path)
+                              }
+                            >
+                              Reveal
+                            </button>
+                            <button
+                              type="button"
+                              className="icon-btn"
+                              onClick={() =>
+                                handleOpenTerminal(item.absolute_path)
+                              }
+                            >
+                              Terminal
+                            </button>
+                            <button
+                              type="button"
+                              className="icon-btn"
+                              aria-haspopup="menu"
+                              aria-expanded={
+                                actionMenuOpen && idx === selectedIndex
+                              }
+                              onClick={() => {
+                                setSelectedIndex(idx);
+                                setActionMenuIndex(0);
+                                setActionMenuOpen((prev) =>
+                                  idx === selectedIndex ? !prev : true
+                                );
+                              }}
+                            >
+                              Actions ▾
+                            </button>
+                          </div>
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+
+                  {actionMenuOpen && searchResults[selectedIndex] ? (
+                    <div className="action-menu-backdrop">
+                      <div
+                        className="action-menu"
+                        role="menu"
+                        aria-label="Selected result actions"
+                      >
+                        <div className="action-menu-header">
+                          <span>
+                            Actions for{" "}
+                            <strong>
+                              {searchResults[selectedIndex].name}
+                            </strong>
+                          </span>
+                          <span className="kbd-hint">Esc close</span>
+                        </div>
+                        {resultActions.map((act, actIdx) => (
                           <button
+                            key={act.id}
                             type="button"
-                            className="icon-btn"
+                            role="menuitem"
+                            className={`action-menu-item${actIdx === actionMenuIndex ? " selected" : ""}`}
                             onClick={() =>
-                              handleRevealResult(item.absolute_path)
+                              act.run(searchResults[selectedIndex])
                             }
                           >
-                            Reveal
+                            <span>{act.label}</span>
+                            <span className="kbd-hint">{act.hint}</span>
                           </button>
-                          <button
-                            type="button"
-                            className="icon-btn"
-                            onClick={() => handleOpenFolder(item.absolute_path)}
-                          >
-                            Folder
-                          </button>
-                          <button
-                            type="button"
-                            className="icon-btn"
-                            onClick={() => handleCopyPath(item.absolute_path)}
-                          >
-                            Copy
-                          </button>
-                        </div>
+                        ))}
                       </div>
-                    </li>
-                  ))}
-                </ul>
+                    </div>
+                  ) : null}
+                </>
               )
             ) : (
               <>
-                {roots.length === 0 ? (
+                {!settings.onboarding_completed && roots.length === 0 ? (
+                  <section
+                    className="onboarding-card"
+                    aria-label="Welcome to Findora"
+                  >
+                    <h2>Welcome to Findora (100% Local &amp; Offline)</h2>
+                    <p style={{ margin: "0 0 0.35rem 0" }}>
+                      Findora searches only the folders you explicitly select —
+                      never your entire disk, and never sends data over the
+                      network.
+                    </p>
+                    <ul>
+                      <li>
+                        <strong>Step 1:</strong> Add your first folder to
+                        index names, metadata, code symbols, and document text.
+                      </li>
+                      <li>
+                        <strong>Step 2:</strong> Optionally configure a local
+                        ONNX model in Settings → Local AI for semantic search.
+                      </li>
+                      <li>
+                        <strong>Step 3:</strong> Press{" "}
+                        <span className="kbd-hint">{settings.shortcut}</span>{" "}
+                        anytime to toggle Findora.
+                      </li>
+                    </ul>
+                    <div className="settings-actions">
+                      <button
+                        type="button"
+                        className="primary-btn"
+                        onClick={() => {
+                          persistPartialSettings({
+                            onboarding_completed: true,
+                          });
+                          setView("folders");
+                          pickAndAddFolder();
+                        }}
+                      >
+                        Add First Folder…
+                      </button>
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        onClick={() =>
+                          persistPartialSettings({
+                            onboarding_completed: true,
+                          })
+                        }
+                      >
+                        Dismiss
+                      </button>
+                    </div>
+                  </section>
+                ) : roots.length === 0 ? (
                   <div className="notice-box">
                     <strong>No folders selected yet:</strong> Open{" "}
                     <strong>Manage Indexed Folders</strong> to add folders for
@@ -1042,215 +1452,453 @@ export function App() {
           </>
         ) : (
           <form className="settings-form" onSubmit={handleSaveSettings}>
-            <div className="notice-box">
-              <strong>
-                Local Model ({modelStatus?.model_id ?? "BAAI/bge-small-en-v1.5"}
-                ):
-              </strong>{" "}
-              {modelStatus?.loaded
-                ? `Loaded (${modelStatus.dimensions}d, verified=${String(modelStatus.verified)})`
-                : `Not loaded — ${modelStatus?.error ?? "unavailable"}`}
-              <br />
-              <span>
-                Dir: <code>{modelStatus?.model_dir ?? "default"}</code> •
-                License: {modelStatus?.license ?? "MIT"}
-              </span>
-              <br />
-              <span>
-                Semantic Index: {embStats.embedded_files} embedded •{" "}
-                {embStats.pending_files} pending • {embStats.total_chunks} chunks
-                / {embStats.total_vectors} vectors
-              </span>
-              {embProgress ? (
-                <div>
-                  Job: {embProgress.status} ({embProgress.files_processed} files,{" "}
-                  {embProgress.chunks_embedded} chunks
-                  {embProgress.message ? `, ${embProgress.message}` : ""})
+            <div
+              className="settings-tabs"
+              role="tablist"
+              aria-label="Settings sections"
+            >
+              {(
+                [
+                  ["general", "General"],
+                  ["search", "Search"],
+                  ["ai", "Local AI"],
+                  ["exclusions", "Exclusions"],
+                  ["monitoring", "Monitoring"],
+                  ["about", "About"],
+                ] as [SettingsTab, string][]
+              ).map(([tabId, label]) => (
+                <button
+                  key={tabId}
+                  type="button"
+                  role="tab"
+                  aria-selected={settingsTab === tabId}
+                  className="tab-btn"
+                  onClick={() => setSettingsTab(tabId)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+
+            {settingsTab === "general" ? (
+              <>
+                <label className="field">
+                  <span>Global Shortcut Trigger (XDG Portal format)</span>
+                  <input
+                    type="text"
+                    value={draftSettings.shortcut}
+                    onChange={(e) =>
+                      setDraftSettings({
+                        ...draftSettings,
+                        shortcut: e.target.value,
+                      })
+                    }
+                  />
+                </label>
+
+                <label className="field">
+                  <span>Theme Preference</span>
+                  <select
+                    value={draftSettings.theme}
+                    onChange={(e) =>
+                      setDraftSettings({
+                        ...draftSettings,
+                        theme: e.target.value as ThemePreference,
+                      })
+                    }
+                  >
+                    <option value="system">System Default</option>
+                    <option value="dark">Dark</option>
+                    <option value="light">Light</option>
+                  </select>
+                </label>
+
+                <label className="checkbox-row">
+                  <input
+                    type="checkbox"
+                    checked={draftSettings.start_hidden}
+                    onChange={(e) =>
+                      setDraftSettings({
+                        ...draftSettings,
+                        start_hidden: e.target.checked,
+                      })
+                    }
+                  />
+                  <span>Start launcher hidden in background</span>
+                </label>
+
+                <label className="checkbox-row">
+                  <input
+                    type="checkbox"
+                    checked={draftSettings.hide_on_blur}
+                    onChange={(e) =>
+                      setDraftSettings({
+                        ...draftSettings,
+                        hide_on_blur: e.target.checked,
+                      })
+                    }
+                  />
+                  <span>Hide launcher when window loses focus</span>
+                </label>
+
+                <label className="checkbox-row">
+                  <input
+                    type="checkbox"
+                    checked={draftSettings.hide_after_open}
+                    onChange={(e) =>
+                      setDraftSettings({
+                        ...draftSettings,
+                        hide_after_open: e.target.checked,
+                      })
+                    }
+                  />
+                  <span>Hide launcher after opening a result</span>
+                </label>
+
+                <div className="settings-actions">
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    onClick={retryShortcut}
+                  >
+                    Retry Portal Registration
+                  </button>
                 </div>
-              ) : null}
-            </div>
+              </>
+            ) : null}
 
-            <div className="settings-actions">
-              <button
-                type="button"
-                className="icon-btn"
-                onClick={() => {
-                  setFeedback(null);
-                  void invoke<ModelStatus>("reload_model")
-                    .then((st) => {
-                      setModelStatus(st);
-                      setFeedback(
-                        st.loaded
-                          ? "Local model verified and loaded."
-                          : `Model unavailable: ${st.error ?? "unknown"}`
+            {settingsTab === "search" ? (
+              <>
+                <label className="field">
+                  <span>Default Search Mode</span>
+                  <select
+                    value={draftSettings.default_search_mode}
+                    onChange={(e) =>
+                      setDraftSettings({
+                        ...draftSettings,
+                        default_search_mode: e.target.value as SearchMode,
+                      })
+                    }
+                  >
+                    <option value="hybrid">
+                      Hybrid (Keyword + Semantic + Structure)
+                    </option>
+                    <option value="keyword_only">Keyword &amp; Metadata Only</option>
+                    <option value="semantic_only">Semantic Vectors Only</option>
+                  </select>
+                </label>
+
+                <label className="field">
+                  <span>Max Results Per Query (5–100)</span>
+                  <input
+                    type="number"
+                    min={5}
+                    max={100}
+                    value={draftSettings.search_result_limit}
+                    onChange={(e) =>
+                      setDraftSettings({
+                        ...draftSettings,
+                        search_result_limit: Number(e.target.value) || 25,
+                      })
+                    }
+                  />
+                </label>
+
+                <div className="notice-box">
+                  <strong>Keyboard Shortcuts:</strong>{" "}
+                  <span className="kbd-hint">↑/↓</span> Select •{" "}
+                  <span className="kbd-hint">Enter</span> Open •{" "}
+                  <span className="kbd-hint">Ctrl+K</span> Action Menu •{" "}
+                  <span className="kbd-hint">Ctrl+Enter</span> Reveal •{" "}
+                  <span className="kbd-hint">Ctrl+T</span> Terminal •{" "}
+                  <span className="kbd-hint">Ctrl+Shift+C</span> Copy Path •{" "}
+                  <span className="kbd-hint">Ctrl+Alt+C</span> Relative Path
+                </div>
+              </>
+            ) : null}
+
+            {settingsTab === "ai" ? (
+              <>
+                <div className="notice-box">
+                  <strong>
+                    Local Model (
+                    {modelStatus?.model_id ?? "BAAI/bge-small-en-v1.5"}):
+                  </strong>{" "}
+                  {modelStatus?.loaded
+                    ? `Loaded (${modelStatus.dimensions}d, verified=${String(modelStatus.verified)})`
+                    : `Not loaded — ${modelStatus?.error ?? "unavailable"}`}
+                  <br />
+                  <span>
+                    Dir: <code>{modelStatus?.model_dir ?? "default"}</code> •
+                    License: {modelStatus?.license ?? "MIT"}
+                  </span>
+                  <br />
+                  <span>
+                    Semantic Index: {embStats.embedded_files} embedded •{" "}
+                    {embStats.pending_files} pending • {embStats.total_chunks}{" "}
+                    chunks / {embStats.total_vectors} vectors
+                  </span>
+                  {embProgress ? (
+                    <div>
+                      Job: {embProgress.status} ({embProgress.files_processed}{" "}
+                      files, {embProgress.chunks_embedded} chunks
+                      {embProgress.message ? `, ${embProgress.message}` : ""})
+                    </div>
+                  ) : null}
+                </div>
+
+                <div className="settings-actions">
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    onClick={() => {
+                      setFeedback(null);
+                      void invoke<ModelStatus>("reload_model")
+                        .then((st) => {
+                          setModelStatus(st);
+                          setFeedback(
+                            st.loaded
+                              ? "Local model verified and loaded."
+                              : `Model unavailable: ${st.error ?? "unknown"}`
+                          );
+                        })
+                        .catch((err: unknown) => setFeedback(String(err)));
+                    }}
+                  >
+                    Verify &amp; Load Model
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    onClick={() => {
+                      void invoke<ModelStatus>("unload_model").then(
+                        setModelStatus
                       );
-                    })
-                    .catch((err: unknown) => setFeedback(String(err)));
-                }}
-              >
-                Verify & Load Model
-              </button>
-              <button
-                type="button"
-                className="icon-btn"
-                onClick={() => {
-                  void invoke<ModelStatus>("unload_model").then(setModelStatus);
-                }}
-              >
-                Unload Model
-              </button>
-              <button
-                type="button"
-                className="primary-btn"
-                onClick={() => {
-                  setFeedback(null);
-                  void invoke("start_embedding_index", { rootId: null }).catch(
-                    (err: unknown) => setFeedback(String(err))
-                  );
-                }}
-              >
-                Index Embeddings
-              </button>
-              <button
-                type="button"
-                className="icon-btn"
-                onClick={() => void invoke("pause_embedding_index")}
-              >
-                Pause
-              </button>
-              <button
-                type="button"
-                className="icon-btn"
-                onClick={() => {
-                  void invoke("resume_embedding_index").catch((err: unknown) =>
-                    setFeedback(String(err))
-                  );
-                }}
-              >
-                Resume
-              </button>
-              <button
-                type="button"
-                className="icon-btn danger"
-                onClick={() => {
-                  void invoke<EmbeddingIndexStats>(
-                    "clear_embedding_index"
-                  ).then((st) => {
-                    setEmbStats(st);
-                    setFeedback("Cleared semantic vectors.");
-                  });
-                }}
-              >
-                Clear Vectors
-              </button>
-            </div>
+                    }}
+                  >
+                    Unload Model
+                  </button>
+                  <button
+                    type="button"
+                    className="primary-btn"
+                    onClick={() => {
+                      setFeedback(null);
+                      void invoke("start_embedding_index", {
+                        rootId: null,
+                      }).catch((err: unknown) => setFeedback(String(err)));
+                    }}
+                  >
+                    Index Embeddings
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    onClick={() => void invoke("pause_embedding_index")}
+                  >
+                    Pause
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    onClick={() => {
+                      void invoke("resume_embedding_index").catch(
+                        (err: unknown) => setFeedback(String(err))
+                      );
+                    }}
+                  >
+                    Resume
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-btn danger"
+                    onClick={() => {
+                      void invoke<EmbeddingIndexStats>(
+                        "clear_embedding_index"
+                      ).then((st) => {
+                        setEmbStats(st);
+                        setFeedback("Cleared semantic vectors.");
+                      });
+                    }}
+                  >
+                    Clear Vectors
+                  </button>
+                </div>
 
-            <label className="field">
-              <span>Local Model Directory (leave blank for default XDG path)</span>
-              <input
-                type="text"
-                value={draftSettings.model_dir ?? ""}
-                onChange={(e) =>
-                  setDraftSettings({
-                    ...draftSettings,
-                    model_dir: e.target.value.trim() ? e.target.value : null,
-                  })
-                }
-                placeholder="~/.local/share/findora/models/bge-small-en-v1.5"
-              />
-            </label>
+                <label className="field">
+                  <span>
+                    Local Model Directory (leave blank for default XDG path)
+                  </span>
+                  <input
+                    type="text"
+                    value={draftSettings.model_dir ?? ""}
+                    onChange={(e) =>
+                      setDraftSettings({
+                        ...draftSettings,
+                        model_dir: e.target.value.trim()
+                          ? e.target.value
+                          : null,
+                      })
+                    }
+                    placeholder="~/.local/share/findora/models/bge-small-en-v1.5"
+                  />
+                </label>
+              </>
+            ) : null}
 
-            <label className="field">
-              <span>Global Shortcut Trigger (XDG Portal format)</span>
-              <input
-                type="text"
-                value={draftSettings.shortcut}
-                onChange={(e) =>
-                  setDraftSettings({
-                    ...draftSettings,
-                    shortcut: e.target.value,
-                  })
-                }
-              />
-            </label>
+            {settingsTab === "exclusions" ? (
+              <>
+                <label className="field">
+                  <span>Excluded Directories (comma-separated)</span>
+                  <input
+                    type="text"
+                    value={draftSettings.exclusions.excluded_dirs.join(", ")}
+                    onChange={(e) =>
+                      setDraftSettings({
+                        ...draftSettings,
+                        exclusions: {
+                          ...draftSettings.exclusions,
+                          excluded_dirs: e.target.value
+                            .split(",")
+                            .map((s) => s.trim())
+                            .filter(Boolean),
+                        },
+                      })
+                    }
+                  />
+                </label>
 
-            <label className="field">
-              <span>Excluded Directories (comma-separated)</span>
-              <input
-                type="text"
-                value={draftSettings.exclusions.excluded_dirs.join(", ")}
-                onChange={(e) =>
-                  setDraftSettings({
-                    ...draftSettings,
-                    exclusions: {
-                      ...draftSettings.exclusions,
-                      excluded_dirs: e.target.value
-                        .split(",")
-                        .map((s) => s.trim())
-                        .filter(Boolean),
-                    },
-                  })
-                }
-              />
-            </label>
+                <label className="field">
+                  <span>Excluded Files (comma-separated)</span>
+                  <input
+                    type="text"
+                    value={draftSettings.exclusions.excluded_files.join(", ")}
+                    onChange={(e) =>
+                      setDraftSettings({
+                        ...draftSettings,
+                        exclusions: {
+                          ...draftSettings.exclusions,
+                          excluded_files: e.target.value
+                            .split(",")
+                            .map((s) => s.trim())
+                            .filter(Boolean),
+                        },
+                      })
+                    }
+                  />
+                </label>
 
-            <label className="checkbox-row">
-              <input
-                type="checkbox"
-                checked={draftSettings.start_hidden}
-                onChange={(e) =>
-                  setDraftSettings({
-                    ...draftSettings,
-                    start_hidden: e.target.checked,
-                  })
-                }
-              />
-              <span>Start launcher hidden in background</span>
-            </label>
+                <label className="field">
+                  <span>Excluded Extensions (comma-separated)</span>
+                  <input
+                    type="text"
+                    value={draftSettings.exclusions.excluded_extensions.join(
+                      ", "
+                    )}
+                    onChange={(e) =>
+                      setDraftSettings({
+                        ...draftSettings,
+                        exclusions: {
+                          ...draftSettings.exclusions,
+                          excluded_extensions: e.target.value
+                            .split(",")
+                            .map((s) => s.trim())
+                            .filter(Boolean),
+                        },
+                      })
+                    }
+                  />
+                </label>
+              </>
+            ) : null}
 
-            <label className="checkbox-row">
-              <input
-                type="checkbox"
-                checked={draftSettings.hide_on_blur}
-                onChange={(e) =>
-                  setDraftSettings({
-                    ...draftSettings,
-                    hide_on_blur: e.target.checked,
-                  })
-                }
-              />
-              <span>Hide launcher when window loses focus</span>
-            </label>
+            {settingsTab === "monitoring" ? (
+              <>
+                <label className="checkbox-row">
+                  <input
+                    type="checkbox"
+                    checked={draftSettings.monitoring_enabled}
+                    onChange={(e) =>
+                      setDraftSettings({
+                        ...draftSettings,
+                        monitoring_enabled: e.target.checked,
+                      })
+                    }
+                  />
+                  <span>Enable live filesystem monitoring (inotify)</span>
+                </label>
 
-            <label className="checkbox-row">
-              <input
-                type="checkbox"
-                checked={draftSettings.monitoring_enabled}
-                onChange={(e) =>
-                  setDraftSettings({
-                    ...draftSettings,
-                    monitoring_enabled: e.target.checked,
-                  })
-                }
-              />
-              <span>Enable live filesystem monitoring (inotify)</span>
-            </label>
+                <label className="field">
+                  <span>Sync Debounce Window (ms, 50–5000)</span>
+                  <input
+                    type="number"
+                    min={50}
+                    max={5000}
+                    value={draftSettings.debounce_ms}
+                    onChange={(e) =>
+                      setDraftSettings({
+                        ...draftSettings,
+                        debounce_ms: Number(e.target.value) || 250,
+                      })
+                    }
+                  />
+                </label>
 
-            <label className="field">
-              <span>Sync Debounce Window (ms, 50–5000)</span>
-              <input
-                type="number"
-                min={50}
-                max={5000}
-                value={draftSettings.debounce_ms}
-                onChange={(e) =>
-                  setDraftSettings({
-                    ...draftSettings,
-                    debounce_ms: Number(e.target.value) || 250,
-                  })
-                }
-              />
-            </label>
+                <div className="notice-box">
+                  <strong>Active Watchers:</strong>{" "}
+                  {syncStatus.roots.filter((r) => r.watch_active).length} /{" "}
+                  {roots.length} roots •{" "}
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    onClick={() => setView("folders")}
+                  >
+                    Open Folder Dashboard
+                  </button>
+                </div>
+              </>
+            ) : null}
+
+            {settingsTab === "about" ? (
+              <>
+                <div className="notice-box">
+                  <strong>Findora v0.1.0</strong> — Offline Local Semantic
+                  Filesystem Search
+                  <br />
+                  <span>
+                    All indexing, SQLite FTS5/vector storage, AST parsing, and
+                    ONNX inference run 100% locally. Findora never sends file
+                    contents, queries, or telemetry over the network.
+                  </span>
+                </div>
+
+                <div className="settings-actions">
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    onClick={() => {
+                      setFeedback(null);
+                      void invoke<string>("export_diagnostics")
+                        .then(async (json) => {
+                          setDiagnosticsJson(json);
+                          if (navigator.clipboard) {
+                            await navigator.clipboard.writeText(json);
+                          }
+                          setFeedback(
+                            "Redacted diagnostics generated and copied to clipboard."
+                          );
+                        })
+                        .catch((err: unknown) => setFeedback(String(err)));
+                    }}
+                  >
+                    Export Redacted Diagnostics
+                  </button>
+                </div>
+
+                {diagnosticsJson ? (
+                  <pre className="diagnostics-pre">{diagnosticsJson}</pre>
+                ) : null}
+              </>
+            ) : null}
 
             <div className="settings-actions">
               <button type="submit" className="primary-btn">
@@ -1259,13 +1907,20 @@ export function App() {
               <button
                 type="button"
                 className="icon-btn"
-                onClick={retryShortcut}
+                onClick={() => {
+                  setView("launcher");
+                  focusSearch();
+                }}
               >
-                Retry Portal Registration
+                Back to Search
               </button>
             </div>
 
-            {feedback ? <div className="notice-box">{feedback}</div> : null}
+            {feedback ? (
+              <div className="notice-box" role="status" aria-live="polite">
+                {feedback}
+              </div>
+            ) : null}
           </form>
         )}
       </main>
@@ -1287,7 +1942,8 @@ export function App() {
           {syncStatus.monitoring_enabled
             ? `Sync: On (${syncStatus.roots.filter((r) => r.watch_active).length})`
             : "Sync: Off"}{" "}
-          • {roots.length} root(s) • {totalFiles} files • Enter open • Esc hide
+          • {roots.length} root(s) • {totalFiles} files • Enter open • Ctrl+K
+          actions • Esc hide
         </span>
       </footer>
     </div>
