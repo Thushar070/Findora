@@ -7,15 +7,15 @@ mod portal;
 mod scanner;
 
 use ashpd::desktop::file_chooser::SelectedFiles;
-use embedder::{EmbeddingCoordinator, ModelRuntime, resolve_model_dir};
+use embedder::{EmbeddingCoordinator, ModelRuntime, effective_model_profile, resolve_model_dir};
 use findora_common::{
-    ChunkConfig, DEFAULT_MODEL_DIMS, DEFAULT_MODEL_ID, EmbeddingIndexStats, ExtractionConfig,
-    LauncherSettings, ModelStatus, RootSummary, SearchFilters, SearchMode, SearchResponse,
-    ShortcutStatus, SyncStatusPayload, default_database_path, default_settings_path, load_settings,
-    redact_path_for_diagnostics, redact_text_for_diagnostics, save_settings,
-    validate_shortcut_trigger,
+    ChunkConfig, EmbeddingIndexStats, ExclusionConfig, ExclusionRule, ExtractionConfig,
+    LauncherSettings, ModelProfile, ModelStatus, RootSummary, SearchFilters, SearchMode,
+    SearchResponse, ShortcutStatus, SyncStatusPayload, default_database_path,
+    default_settings_path, load_settings, redact_path_for_diagnostics, redact_text_for_diagnostics,
+    save_settings, validate_shortcut_trigger,
 };
-use findora_filesystem::validate_root_candidate;
+use findora_filesystem::{ExclusionMatcher, validate_root_candidate};
 use findora_search::execute_hybrid_search;
 use findora_storage::Storage;
 use findora_sync::{EmbedBatchFn, SyncContext, WatcherPool, reconcile_root};
@@ -157,6 +157,11 @@ fn get_launcher_state(state: State<'_, Arc<AppState>>) -> Result<LauncherStatePa
         .lock()
         .map_err(|_| "shortcut status lock poisoned".to_string())?
         .clone();
+    let model_status = state
+        .model
+        .lock()
+        .map_err(|_| "model lock poisoned".to_string())?
+        .status();
     let (roots, embedding_stats) = {
         let db = state
             .storage
@@ -164,15 +169,10 @@ fn get_launcher_state(state: State<'_, Arc<AppState>>) -> Result<LauncherStatePa
             .map_err(|_| "storage lock poisoned".to_string())?;
         let roots = db.list_roots().map_err(|e| e.to_string())?;
         let stats = db
-            .embedding_index_stats(DEFAULT_MODEL_ID, DEFAULT_MODEL_DIMS)
+            .embedding_index_stats(&model_status.model_id, model_status.dimensions)
             .map_err(|e| e.to_string())?;
         (roots, stats)
     };
-    let model_status = state
-        .model
-        .lock()
-        .map_err(|_| "model lock poisoned".to_string())?
-        .status();
     let sync_status = build_sync_status(&state, settings.monitoring_enabled)?;
     Ok(LauncherStatePayload {
         settings,
@@ -484,18 +484,28 @@ fn search(
     limit: Option<usize>,
 ) -> Result<SearchResponse, String> {
     let effective_mode = mode.unwrap_or(SearchMode::Hybrid);
-    let query_vec = if effective_mode != SearchMode::KeywordOnly && !query.trim().is_empty() {
+    let (query_vec, active_model_id) = {
         let mut rt = state
             .model
             .lock()
             .map_err(|_| "model lock poisoned".to_string())?;
-        if rt.is_loaded() {
-            rt.embed_query(&query).ok()
+        let model_id = rt.status().model_id;
+        if effective_mode == SearchMode::SemanticOnly && !rt.is_loaded() {
+            return Err(
+                "Semantic search is unavailable because no local embedding model is loaded. Switch to Hybrid or Keyword mode, or load a model in Settings → Local AI."
+                    .to_string(),
+            );
+        }
+        let vec = if effective_mode != SearchMode::KeywordOnly && !query.trim().is_empty() {
+            if rt.is_loaded() {
+                Some(rt.embed_query(&query)?)
+            } else {
+                None
+            }
         } else {
             None
-        }
-    } else {
-        None
+        };
+        (vec, model_id)
     };
 
     let db = state
@@ -506,12 +516,106 @@ fn search(
         &db,
         &query,
         query_vec.as_deref(),
-        DEFAULT_MODEL_ID,
+        &active_model_id,
         &filters.unwrap_or_default(),
         effective_mode,
         limit.unwrap_or(50),
     )
     .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_recommended_exclusions() -> ExclusionConfig {
+    ExclusionConfig::recommended()
+}
+
+#[tauri::command]
+fn preview_exclusion_rule(
+    state: State<'_, Arc<AppState>>,
+    rule: ExclusionRule,
+) -> Result<Vec<String>, String> {
+    let cfg = ExclusionConfig {
+        rules: vec![rule],
+        ..ExclusionConfig::default()
+    };
+    let matcher = ExclusionMatcher::from_config(&cfg);
+    let roots = {
+        let db = state
+            .storage
+            .lock()
+            .map_err(|_| "storage lock poisoned".to_string())?;
+        db.list_roots().map_err(|e| e.to_string())?
+    };
+
+    let mut matches = Vec::new();
+    let stop = AtomicBool::new(false);
+    for root in roots {
+        let root_path = PathBuf::from(&root.path);
+        if !root_path.exists() {
+            continue;
+        }
+        let mut stack = vec![root_path.clone()];
+        while let Some(dir) = stack.pop() {
+            if matches.len() >= 50 || stop.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+            let Ok(rd) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in rd.flatten() {
+                if matches.len() >= 50 {
+                    break;
+                }
+                let path = entry.path();
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() {
+                    continue;
+                }
+                let rel = path
+                    .strip_prefix(&root_path)
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let name = entry.file_name();
+                if matcher.is_entry_excluded(&rel, &name, ft.is_dir()) {
+                    matches.push(format!("{}/{}", root.display_name, rel));
+                } else if ft.is_dir() {
+                    stack.push(path);
+                }
+            }
+        }
+    }
+    Ok(matches)
+}
+
+#[tauri::command]
+async fn apply_exclusions_and_reconcile(state: State<'_, Arc<AppState>>) -> Result<usize, String> {
+    let settings = state
+        .settings
+        .lock()
+        .map_err(|_| "settings lock poisoned".to_string())?
+        .clone();
+    let roots = {
+        let db = state
+            .storage
+            .lock()
+            .map_err(|_| "storage lock poisoned".to_string())?;
+        db.list_roots().map_err(|e| e.to_string())?
+    };
+    let ctx = build_sync_context(&state, &settings);
+    let count = roots.len();
+    tauri::async_runtime::spawn_blocking(move || {
+        let stop = AtomicBool::new(false);
+        for root in roots {
+            if !root.paused {
+                let _ = reconcile_root(&ctx, root.id, std::path::Path::new(&root.path), &stop);
+            }
+        }
+    })
+    .await
+    .map_err(|e| format!("reconcile failed: {e}"))?;
+    Ok(count)
 }
 
 #[tauri::command]
@@ -533,19 +637,146 @@ async fn reload_model(
         .lock()
         .map_err(|_| "settings lock poisoned".to_string())?
         .clone();
+    let profile = effective_model_profile(&settings);
     let dir = resolve_model_dir(&settings);
-    let sha = settings.expected_model_sha256.clone();
     let model = Arc::clone(&state.model);
 
     let status = tauri::async_runtime::spawn_blocking(move || {
         let mut rt = model
             .lock()
             .map_err(|_| "model lock poisoned".to_string())?;
-        Ok::<ModelStatus, String>(rt.reload(&dir, sha.as_deref()))
+        Ok::<ModelStatus, String>(rt.reload_profile(&dir, &profile))
     })
     .await
     .map_err(|e| format!("model reload task failed: {e}"))??;
 
+    let _ = app.emit("model-status", &status);
+    Ok(status)
+}
+
+#[tauri::command]
+async fn test_model_profile(profile: ModelProfile) -> Result<ModelStatus, String> {
+    let dir = profile
+        .model_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(findora_common::default_model_dir);
+    tauri::async_runtime::spawn_blocking(move || {
+        match findora_embeddings::LocalEmbeddingEngine::load_from_profile(&dir, &profile) {
+            Ok((_engine, status)) => Ok(status),
+            Err(err) => {
+                let mut st = findora_embeddings::inspect_model_profile(&dir, &profile);
+                if st.error.is_none() {
+                    st.error = Some(err.to_string());
+                }
+                Ok(st)
+            }
+        }
+    })
+    .await
+    .map_err(|e| format!("model test task failed: {e}"))?
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct SwitchModelResponse {
+    status: ModelStatus,
+    needs_reembed: bool,
+}
+
+#[tauri::command]
+async fn switch_model_profile(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    profile: ModelProfile,
+) -> Result<SwitchModelResponse, String> {
+    state.emb_coordinator.cancel();
+    let dir = profile
+        .model_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(findora_common::default_model_dir);
+
+    let model = Arc::clone(&state.model);
+    let profile_clone = profile.clone();
+    let status = tauri::async_runtime::spawn_blocking(move || {
+        let mut rt = model
+            .lock()
+            .map_err(|_| "model lock poisoned".to_string())?;
+        Ok::<ModelStatus, String>(rt.reload_profile(&dir, &profile_clone))
+    })
+    .await
+    .map_err(|e| format!("model switch task failed: {e}"))??;
+
+    if !status.loaded {
+        let _ = app.emit("model-status", &status);
+        return Err(status
+            .error
+            .unwrap_or_else(|| "failed to load selected model".to_string()));
+    }
+
+    let needs_reembed = {
+        let mut db = state
+            .storage
+            .lock()
+            .map_err(|_| "storage lock poisoned".to_string())?;
+        db.switch_embedding_model(
+            &status.model_id,
+            status.dimensions,
+            status.sha256.as_deref(),
+        )
+        .map_err(|e| e.to_string())?
+    };
+
+    {
+        let mut guard = state
+            .settings
+            .lock()
+            .map_err(|_| "settings lock poisoned".to_string())?;
+        let mut next = guard.clone();
+        next.model_dir = profile.model_dir.clone();
+        next.expected_model_sha256 = profile.expected_sha256.clone();
+        next.model_profile = profile;
+        save_settings(&state.settings_path, &next).map_err(|e| e.to_string())?;
+        *guard = next;
+    }
+
+    let _ = app.emit("model-status", &status);
+    Ok(SwitchModelResponse {
+        status,
+        needs_reembed,
+    })
+}
+
+#[tauri::command]
+fn remove_model_registration(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<ModelStatus, String> {
+    state.emb_coordinator.cancel();
+    let status = {
+        let mut rt = state
+            .model
+            .lock()
+            .map_err(|_| "model lock poisoned".to_string())?;
+        rt.unload()
+    };
+    {
+        let mut guard = state
+            .settings
+            .lock()
+            .map_err(|_| "settings lock poisoned".to_string())?;
+        let mut next = guard.clone();
+        next.model_dir = None;
+        next.expected_model_sha256 = None;
+        next.model_profile = ModelProfile::default();
+        next.model_profile.expected_sha256 = None;
+        save_settings(&state.settings_path, &next).map_err(|e| e.to_string())?;
+        *guard = next;
+    }
     let _ = app.emit("model-status", &status);
     Ok(status)
 }
@@ -564,11 +795,16 @@ fn unload_model(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<Model
 
 #[tauri::command]
 fn get_embedding_stats(state: State<'_, Arc<AppState>>) -> Result<EmbeddingIndexStats, String> {
+    let st = state
+        .model
+        .lock()
+        .map_err(|_| "model lock poisoned".to_string())?
+        .status();
     let db = state
         .storage
         .lock()
         .map_err(|_| "storage lock poisoned".to_string())?;
-    db.embedding_index_stats(DEFAULT_MODEL_ID, DEFAULT_MODEL_DIMS)
+    db.embedding_index_stats(&st.model_id, st.dimensions)
         .map_err(|e| e.to_string())
 }
 
@@ -612,12 +848,17 @@ fn cancel_embedding_index(state: State<'_, Arc<AppState>>) {
 #[tauri::command]
 fn clear_embedding_index(state: State<'_, Arc<AppState>>) -> Result<EmbeddingIndexStats, String> {
     state.emb_coordinator.cancel();
+    let st = state
+        .model
+        .lock()
+        .map_err(|_| "model lock poisoned".to_string())?
+        .status();
     let mut db = state
         .storage
         .lock()
         .map_err(|_| "storage lock poisoned".to_string())?;
     db.clear_embeddings().map_err(|e| e.to_string())?;
-    db.embedding_index_stats(DEFAULT_MODEL_ID, DEFAULT_MODEL_DIMS)
+    db.embedding_index_stats(&st.model_id, st.dimensions)
         .map_err(|e| e.to_string())
 }
 
@@ -680,15 +921,9 @@ fn get_relative_result_path(
 }
 
 #[tauri::command]
-fn resize_launcher_window(window: WebviewWindow, expanded: bool) -> Result<(), String> {
-    let (width, height) = if expanded {
-        (780.0, 580.0)
-    } else {
-        (680.0, 440.0)
-    };
-    window
-        .set_size(tauri::Size::Logical(tauri::LogicalSize::new(width, height)))
-        .map_err(|e| format!("failed to resize launcher window: {e}"))
+fn resize_launcher_window(_window: WebviewWindow, _expanded: bool) -> Result<(), String> {
+    // Window is now comfortably sized (960x660, resizable) so user dimensions are preserved.
+    Ok(())
 }
 
 #[tauri::command]
@@ -716,7 +951,7 @@ fn export_diagnostics(state: State<'_, Arc<AppState>>) -> Result<String, String>
             .map_err(|_| "storage lock poisoned".to_string())?;
         let roots = db.list_roots().map_err(|e| e.to_string())?;
         let stats = db
-            .embedding_index_stats(DEFAULT_MODEL_ID, DEFAULT_MODEL_DIMS)
+            .embedding_index_stats(&model_status.model_id, model_status.dimensions)
             .map_err(|e| e.to_string())?;
         (roots, stats)
     };
@@ -838,9 +1073,10 @@ fn main() {
     let coordinator = Arc::new(ScanCoordinator::default());
     let emb_coordinator = Arc::new(EmbeddingCoordinator::default());
     let model_dir = resolve_model_dir(&initial_settings);
-    let model = Arc::new(Mutex::new(ModelRuntime::new(
+    let model_profile = effective_model_profile(&initial_settings);
+    let model = Arc::new(Mutex::new(ModelRuntime::from_profile(
         &model_dir,
-        initial_settings.expected_model_sha256.as_deref(),
+        &model_profile,
     )));
     let (shortcut_tx, shortcut_rx) = watch::channel(initial_settings.shortcut.clone());
 
@@ -881,6 +1117,9 @@ fn main() {
             resume_root,
             remove_root,
             search,
+            get_recommended_exclusions,
+            preview_exclusion_rule,
+            apply_exclusions_and_reconcile,
             open_result_path,
             reveal_result_path,
             open_result_folder,
@@ -891,6 +1130,9 @@ fn main() {
             export_diagnostics,
             get_model_status,
             reload_model,
+            test_model_profile,
+            switch_model_profile,
+            remove_model_registration,
             unload_model,
             get_embedding_stats,
             start_embedding_index,

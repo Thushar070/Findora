@@ -1,6 +1,5 @@
 use findora_common::{
-    DEFAULT_MODEL_DIMS, DEFAULT_MODEL_ID, EmbeddingProgressEvent, LauncherSettings, ModelStatus,
-    default_model_dir,
+    EmbeddingProgressEvent, LauncherSettings, ModelProfile, ModelStatus, default_model_dir,
 };
 use findora_embeddings::LocalEmbeddingEngine;
 use findora_embeddings::chunker::{chunk_document, is_code_extension};
@@ -10,10 +9,24 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter};
 
+/// Resolves the effective [`ModelProfile`] taking legacy `model_dir`/`expected_model_sha256` into account.
+#[must_use]
+pub fn effective_model_profile(settings: &LauncherSettings) -> ModelProfile {
+    let mut profile = settings.model_profile.clone();
+    if profile.model_dir.is_none() && settings.model_dir.is_some() {
+        profile.model_dir = settings.model_dir.clone();
+    }
+    if profile.expected_sha256.is_none() && settings.expected_model_sha256.is_some() {
+        profile.expected_sha256 = settings.expected_model_sha256.clone();
+    }
+    profile
+}
+
 /// Resolves the configured or default local model directory.
 #[must_use]
 pub fn resolve_model_dir(settings: &LauncherSettings) -> PathBuf {
-    settings
+    let profile = effective_model_profile(settings);
+    profile
         .model_dir
         .as_deref()
         .map(str::trim)
@@ -29,16 +42,16 @@ pub struct ModelRuntime {
 }
 
 impl ModelRuntime {
-    /// Initializes model status without crashing if model files are absent.
+    /// Initializes model status from `dir` and `profile` without crashing if model files are absent.
     #[must_use]
-    pub fn new(dir: &Path, expected_sha256: Option<&str>) -> Self {
-        match LocalEmbeddingEngine::load_from_dir(dir, expected_sha256) {
+    pub fn from_profile(dir: &Path, profile: &ModelProfile) -> Self {
+        match LocalEmbeddingEngine::load_from_profile(dir, profile) {
             Ok((engine, status)) => Self {
                 engine: Some(engine),
                 status,
             },
             Err(err) => {
-                let mut status = findora_embeddings::inspect_model_dir(dir, expected_sha256);
+                let mut status = findora_embeddings::inspect_model_profile(dir, profile);
                 if status.error.is_none() {
                     status.error = Some(err.to_string());
                 }
@@ -50,10 +63,10 @@ impl ModelRuntime {
         }
     }
 
-    /// Reloads the model from `dir` with optional SHA-256 verification.
-    pub fn reload(&mut self, dir: &Path, expected_sha256: Option<&str>) -> ModelStatus {
+    /// Reloads the model from `dir` with `profile`.
+    pub fn reload_profile(&mut self, dir: &Path, profile: &ModelProfile) -> ModelStatus {
         self.engine = None;
-        let next = Self::new(dir, expected_sha256);
+        let next = Self::from_profile(dir, profile);
         self.engine = next.engine;
         self.status = next.status;
         self.status.clone()
@@ -243,11 +256,19 @@ fn run_embedding_loop(
             return Ok(());
         }
 
+        let (active_model_id, active_dims) = {
+            let rt = model
+                .lock()
+                .map_err(|_| "model lock poisoned".to_string())?;
+            let st = rt.status();
+            (st.model_id, st.dimensions)
+        };
+
         let candidates = {
             let db = storage
                 .lock()
                 .map_err(|_| "storage lock poisoned".to_string())?;
-            db.entries_needing_embedding(root_id, DEFAULT_MODEL_ID, DEFAULT_MODEL_DIMS, 8)
+            db.entries_needing_embedding(root_id, &active_model_id, active_dims, 8)
                 .map_err(|e| e.to_string())?
         };
 
@@ -270,8 +291,8 @@ fn run_embedding_loop(
                     cand.entry_id,
                     cand.root_id,
                     &cand.content_hash,
-                    DEFAULT_MODEL_ID,
-                    DEFAULT_MODEL_DIMS,
+                    &active_model_id,
+                    active_dims,
                     &[],
                 );
                 files_processed += 1;
@@ -329,8 +350,8 @@ fn run_embedding_loop(
                         cand.entry_id,
                         cand.root_id,
                         &cand.content_hash,
-                        DEFAULT_MODEL_ID,
-                        DEFAULT_MODEL_DIMS,
+                        &active_model_id,
+                        active_dims,
                         &chunk_inputs,
                     )
                     .map_err(|e| e.to_string())?

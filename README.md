@@ -3,64 +3,76 @@
 **Your filesystem, understood.**  
 *Describe what you're looking for. Findora finds where it lives.*
 
-Findora is a fully offline, local-first semantic filesystem search and navigation application for Linux (primary target: **Kali Linux Rolling, KDE Plasma 6, Wayland, x86_64**).
+Findora is a fully offline, local-first semantic filesystem search and navigation application for Linux (**Kali Linux Rolling, KDE Plasma 6, Wayland, x86_64**).
 
-## Current Status: Release Candidate v0.1.1 (Phase 9 Complete)
+## What Findora Does
 
-- **Phases 0–8:** Global launcher shell with single-instance Unix socket (`--activate`), XDG Desktop Portal `GlobalShortcuts` (`Ctrl+Shift+Space`), user-selected roots (`crates/findora-filesystem`), SQLite + FTS5 + `sqlite-vec` (`crates/findora-storage`), plain/PDF/DOCX extraction (`crates/findora-extract`), local `BAAI/bge-small-en-v1.5` ONNX embeddings (`crates/findora-embeddings`), Tree-sitter AST & document structure parsing (`crates/findora-parse`), hybrid RRF search (`crates/findora-search`), live `inotify` incremental sync (`crates/findora-sync`), keyboard-first UI (`Ctrl+K` action menu, light/dark/system themes), and consistency/security hardening.
-- **Phase 9:** Production release binary, `.deb` packaging (`packaging/linux/build-deb.sh`), Freedesktop `.desktop` entry & hicolor SVG/PNG icons, XDG data separation, and CI release-candidate workflow.
+Findora searches only the folders you explicitly select. It indexes file names, folder paths, file sizes, modified timestamps, extracted text (plain text, source code, Markdown, PDF, DOCX), and code/document structure completely locally — nothing is ever uploaded, and original files are never modified or deleted.
 
 ## Installation (Debian / Kali Linux)
 
-### Option 1: Install from `.deb` Package
-
 ```bash
-# Build the .deb package locally (requires build prerequisites below)
+# Build the .deb package
 ./packaging/linux/build-deb.sh
 
-# Install the generated package
+# Install the package
 sudo apt install ./target/release/bundle/deb/findora_0.1.1_amd64.deb
 
-# Launch from KDE Application Menu or via desktop ID:
+# Launch from KDE Application Menu or via desktop ID
 gtk-launch findora
 ```
 
 Runtime dependencies: `libwebkit2gtk-4.1-0`, `libgtk-3-0`, `xdg-desktop-portal`, `xdg-utils`.
 
-### Uninstall
+### Uninstall & Data Preservation
 
 ```bash
-# Remove Findora binary, desktop entry, and icons (preserves user settings, DB, and models)
 sudo apt remove findora
 ```
 
-User data is stored under XDG directories (`~/.config/findora/settings.json`, `~/.local/share/findora/findora.db`, `~/.local/share/findora/models/`) and is preserved across upgrades and normal package removal.
+Removing the package removes `/usr/bin/findora-desktop`, `/usr/share/applications/findora.desktop`, and icons. User data under `~/.config/findora/settings.json`, `~/.local/share/findora/findora.db`, and `~/.local/share/findora/models/` is preserved across upgrades and normal removal.
 
-## Offline Local Embedding Model Setup (`BAAI/bge-small-en-v1.5`)
+## First-Time Setup
 
-Findora works immediately in **Keyword & Metadata** mode without any model. For **Semantic & Hybrid** search, manually place the verified `BAAI/bge-small-en-v1.5` ONNX files (`model.onnx`, `tokenizer.json`, `config.json`, `special_tokens_map.json`, `tokenizer_config.json`) in:
+1. **Onboarding:** On first launch, Findora guides you through a 6-step setup (Welcome → Select Folders → Exclusions → Local AI → Indexing → First Search). You can revisit the full **Help** guide anytime (`F1` or the **Help** button).
+2. **Adding Folders:** Open **Folders** (`Ctrl+Shift+F`) and click **Add Folder…** to select project or document folders.
+3. **Search Modes:**
+   - **Keyword Search:** Works immediately with zero AI model installed.
+   - **Semantic Search:** Finds conceptually related files when exact words differ (requires a verified local ONNX model).
+   - **Hybrid Search:** Combines Keyword, Semantic, and code/document structure ranking.
 
-```text
-~/.local/share/findora/models/bge-small-en-v1.5/
-```
+## User-Controlled Exclusions
 
-Then open **Settings → Local AI → Verify & Load Model**. Findora verifies the SHA-256 checksum locally and never downloads models automatically.
+Findora does **not** silently exclude `.env` or secret files by default. In **Settings → Exclusions**, you can:
+- Click **Review Recommended Exclusions** to explicitly review and apply recommended rules (`.git`, `node_modules`, `target`, `.venv`, `.env`, `.env.*`, `*.pem`, `*.key`, `credentials.json`, `id_rsa`, `id_ed25519`).
+- Add custom rules by **File Name**, **Directory Name**, **Extension**, **Glob (`*` / `?`)**, or **Exact Relative Path**, preview matches, toggle rules on/off, and click **Apply & Update Index** without deleting files on disk.
 
-## Build Prerequisites (Debian / Kali Linux)
+## Local Embedding Models (100% Offline)
 
-```bash
-sudo apt-get update && sudo apt-get install -y \
-  libwebkit2gtk-4.1-dev \
-  libgtk-3-dev \
-  libayatana-appindicator3-dev \
-  librsvg2-dev \
-  pkg-config \
-  patchelf \
-  desktop-file-utils \
-  dpkg
-```
+Findora never downloads models automatically. To enable Semantic & Hybrid search, open **Settings → Local AI** and point Findora to a local directory containing:
+- `model.onnx`
+- `tokenizer.json`
+- `config.json` (`hidden_size` 64–4096)
+- `special_tokens_map.json`
+- `tokenizer_config.json`
 
-## Verification Commands
+Use **Validate & Test Sample Input** to verify files, optional SHA-256 checksum, and sample inference before clicking **Save, Load & Switch Model**.
+
+| Model | Dimensions / RAM | Status |
+|---|---|---|
+| `BAAI/bge-small-en-v1.5` | 384d / ~330 MiB | Tested & Supported |
+| `intfloat/e5-small-v2`, `BAAI/bge-base-en-v1.5` | 384d–768d / ~350–650 MiB | Compatible in Principle (Untested) |
+| GGUF / PyTorch-only / LLM chat models | — | Unsupported |
+
+Switching to a model with different dimensions safely rebuilds the vector table while preserving your indexed file metadata and keyword search.
+
+## Troubleshooting
+
+- **Global shortcut (`Ctrl+Shift+Space`) not working:** Open **Settings → General → Retry Portal Registration**, or bind `findora-desktop --activate` in KDE System Settings → Shortcuts.
+- **Semantic search says unavailable:** Load a local ONNX model in **Settings → Local AI** or switch the search mode dropdown to **Keyword Search**.
+- **Missing files in search:** Check **Folders** for scan/permission status and **Settings → Exclusions** for active rules.
+
+## Build & Verification Commands
 
 ```bash
 cargo fmt --check

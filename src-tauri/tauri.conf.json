@@ -13,12 +13,14 @@
     "windows": [
       {
         "label": "main",
-        "title": "Findora",
-        "width": 680,
-        "height": 440,
+        "title": "Findora — Your filesystem, understood.",
+        "width": 960,
+        "height": 660,
+        "minWidth": 740,
+        "minHeight": 520,
         "center": true,
-        "decorations": false,
-        "resizable": false,
+        "decorations": true,
+        "resizable": true,
         "visible": false
       }
     ],

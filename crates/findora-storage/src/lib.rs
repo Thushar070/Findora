@@ -587,6 +587,27 @@ impl Storage {
             tx.commit().map_err(map_sqlite_err)?;
         }
 
+        if current < 6 {
+            let tx = self.conn.transaction().map_err(map_sqlite_err)?;
+            tx.execute_batch(
+                "CREATE TABLE embedding_model_metadata (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    model_id TEXT NOT NULL,
+                    dimensions INTEGER NOT NULL,
+                    sha256 TEXT,
+                    updated_at INTEGER NOT NULL
+                );",
+            )
+            .map_err(map_sqlite_err)?;
+
+            tx.execute(
+                "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
+                params![6i64, "embedding_model_metadata", now_unix_secs()],
+            )
+            .map_err(map_sqlite_err)?;
+            tx.commit().map_err(map_sqlite_err)?;
+        }
+
         Ok(())
     }
 
@@ -1281,9 +1302,13 @@ impl Storage {
         dimensions: usize,
         chunks: &[ChunkVectorInput],
     ) -> Result<bool, FindoraError> {
-        if dimensions != DEFAULT_MODEL_DIMS {
+        let expected_dims = self
+            .active_vector_model()?
+            .map(|(_, d, _)| d)
+            .unwrap_or(DEFAULT_MODEL_DIMS);
+        if dimensions != expected_dims {
             return Err(FindoraError::ModelUnavailable(format!(
-                "vector dimension mismatch: expected {DEFAULT_MODEL_DIMS}, got {dimensions}"
+                "vector dimension mismatch: expected {expected_dims}, got {dimensions}"
             )));
         }
         for c in chunks {
@@ -1383,9 +1408,13 @@ impl Storage {
         model_id: &str,
         limit: usize,
     ) -> Result<Vec<VectorSearchHit>, FindoraError> {
-        if query_vec.len() != DEFAULT_MODEL_DIMS {
+        let expected_dims = self
+            .active_vector_model()?
+            .map(|(_, d, _)| d)
+            .unwrap_or(DEFAULT_MODEL_DIMS);
+        if query_vec.len() != expected_dims {
             return Err(FindoraError::ModelUnavailable(format!(
-                "query vector dimension mismatch: expected {DEFAULT_MODEL_DIMS}, got {}",
+                "query vector dimension mismatch: expected {expected_dims}, got {}",
                 query_vec.len()
             )));
         }
@@ -2390,6 +2419,90 @@ impl Storage {
 
         self.verify_consistency()
     }
+
+    /// Returns the currently tracked `(model_id, dimensions, sha256)` for `vec_chunks`, if any.
+    pub fn active_vector_model(
+        &self,
+    ) -> Result<Option<(String, usize, Option<String>)>, FindoraError> {
+        self.conn
+            .query_row(
+                "SELECT model_id, dimensions, sha256 FROM embedding_model_metadata WHERE id = 1",
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)? as usize,
+                        r.get::<_, Option<String>>(2)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(map_sqlite_err)
+    }
+
+    /// Safely switches the vector index to `(model_id, dimensions, sha256)`.
+    /// If model identity or dimensions changed, clears incompatible chunks/vectors and recreates
+    /// `vec_chunks` with `float[dimensions]`, preserving all file metadata, FTS5, and symbols.
+    /// Returns `true` if existing embeddings were reset for re-embedding.
+    pub fn switch_embedding_model(
+        &mut self,
+        model_id: &str,
+        dimensions: usize,
+        sha256: Option<&str>,
+    ) -> Result<bool, FindoraError> {
+        if !(64..=4096).contains(&dimensions) {
+            return Err(FindoraError::InvalidConfig(format!(
+                "invalid embedding dimensions {dimensions}; expected 64..=4096"
+            )));
+        }
+
+        let current = self.active_vector_model()?;
+        let same_model = match &current {
+            Some((cur_id, cur_dims, cur_sha)) => {
+                cur_id == model_id
+                    && *cur_dims == dimensions
+                    && (sha256.is_none() || cur_sha.as_deref() == sha256)
+            }
+            None => dimensions == DEFAULT_MODEL_DIMS,
+        };
+
+        let tx = self.conn.transaction().map_err(map_sqlite_err)?;
+        let mut reset = false;
+        if !same_model {
+            tx.execute_batch(
+                "DROP TRIGGER IF EXISTS trg_chunks_vec_delete;
+                 DROP TABLE IF EXISTS vec_chunks;
+                 DELETE FROM chunks;
+                 DELETE FROM entry_embedding_state;",
+            )
+            .map_err(map_sqlite_err)?;
+
+            let create_vec = format!(
+                "CREATE VIRTUAL TABLE vec_chunks USING vec0(
+                    embedding float[{dimensions}] distance_metric=cosine
+                );
+                CREATE TRIGGER trg_chunks_vec_delete AFTER DELETE ON chunks BEGIN
+                    DELETE FROM vec_chunks WHERE rowid = OLD.id;
+                END;"
+            );
+            tx.execute_batch(&create_vec).map_err(map_sqlite_err)?;
+            reset = true;
+        }
+
+        tx.execute(
+            "INSERT INTO embedding_model_metadata (id, model_id, dimensions, sha256, updated_at)
+             VALUES (1, ?1, ?2, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET
+               model_id = excluded.model_id,
+               dimensions = excluded.dimensions,
+               sha256 = excluded.sha256,
+               updated_at = excluded.updated_at",
+            params![model_id, dimensions as i64, sha256, now_unix_secs()],
+        )
+        .map_err(map_sqlite_err)?;
+        tx.commit().map_err(map_sqlite_err)?;
+        Ok(reset)
+    }
 }
 
 fn escape_like(input: &str) -> String {
@@ -2466,7 +2579,7 @@ mod tests {
 
         let root_id = {
             let mut db = Storage::open(&db_path).expect("open db");
-            assert_eq!(db.schema_version().expect("version"), 5);
+            assert_eq!(db.schema_version().expect("version"), 6);
 
             let root = db
                 .add_root("/tmp/project_a", b"/tmp/project_a", "project_a")
@@ -2941,12 +3054,63 @@ mod tests {
         }
 
         let upgraded = Storage::open(&db_path).expect("upgrade v1 -> v5");
-        assert_eq!(upgraded.schema_version().expect("version"), 5);
+        assert_eq!(upgraded.schema_version().expect("version"), 6);
         let roots = upgraded.list_roots().expect("roots preserved");
         assert_eq!(roots.len(), 1);
         assert_eq!(roots[0].display_name, "Legacy");
         assert!(upgraded.verify_consistency().expect("clean").is_clean());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn model_switching_rebuilds_vec_chunks_preserving_metadata_and_fts() {
+        let mut db = Storage::open_in_memory().expect("open");
+        let root = db.add_root("/tmp/m", b"/tmp/m", "m").expect("root");
+        let e = sample_entry("notes.txt", "notes.txt", EntryType::File);
+        let eid = db
+            .upsert_single_entry(root.id, &e)
+            .expect("upsert")
+            .expect("id");
+        db.store_extraction_result(
+            eid,
+            root.id,
+            ExtractionStatus::Ok,
+            Some("findora semantic test"),
+            21,
+            Some(100),
+            None,
+        )
+        .expect("store text");
+
+        // Switch from default 384d to 768d model
+        let reset = db
+            .switch_embedding_model("custom/768-model", 768, Some("sha768"))
+            .expect("switch to 768");
+        assert!(reset);
+
+        let vec_768 = vec![0.1f32; 768];
+        let chunk = ChunkVectorInput {
+            chunk_index: 0,
+            start_char: 0,
+            end_char: 21,
+            text_hash: "h1".to_string(),
+            content_text: "findora semantic test".to_string(),
+            embedding: vec_768.clone(),
+        };
+        db.replace_entry_chunks_and_vectors(eid, root.id, "h1", "custom/768-model", 768, &[chunk])
+            .expect("insert 768d vector");
+
+        let knn = db
+            .search_vector_knn(&vec_768, &SearchFilters::default(), "custom/768-model", 5)
+            .expect("search 768d");
+        assert_eq!(knn.len(), 1);
+
+        // Metadata & FTS5 remain completely intact
+        let fts = db
+            .search_fts("semantic", &SearchFilters::default(), 5)
+            .expect("fts");
+        assert_eq!(fts.len(), 1);
+        assert!(db.verify_consistency().expect("clean").is_clean());
     }
 }

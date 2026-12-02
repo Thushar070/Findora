@@ -70,60 +70,172 @@ pub enum ShortcutStatus {
     Unavailable { reason: String },
 }
 
-/// Configurable directory and file exclusion rules.
+/// Rule matching kind for user-configured exclusions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExclusionRuleType {
+    ExactPath,
+    FileName,
+    DirName,
+    Extension,
+    Glob,
+}
+
+/// Single user-defined exclusion rule.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExclusionRule {
+    pub id: String,
+    pub enabled: bool,
+    pub rule_type: ExclusionRuleType,
+    pub pattern: String,
+    pub case_sensitive: bool,
+    pub description: Option<String>,
+}
+
+impl Default for ExclusionRule {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            enabled: true,
+            rule_type: ExclusionRuleType::FileName,
+            pattern: String::new(),
+            case_sensitive: true,
+            description: None,
+        }
+    }
+}
+
+/// Configurable directory and file exclusion rules.
+/// By default, NO files or directories (including `.env` or secret patterns) are silently excluded.
+/// Users can explicitly apply [`ExclusionConfig::recommended()`] or add custom rules.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ExclusionConfig {
     pub excluded_dirs: Vec<String>,
     pub excluded_files: Vec<String>,
     pub excluded_extensions: Vec<String>,
     pub excluded_prefixes: Vec<String>,
+    pub rules: Vec<ExclusionRule>,
 }
 
-impl Default for ExclusionConfig {
+impl ExclusionConfig {
+    /// Returns an explicit recommended exclusion preset for user review & confirmation.
+    /// Never applied silently without user confirmation.
+    #[must_use]
+    pub fn recommended() -> Self {
+        let mut rules = Vec::new();
+        let dir_items = [
+            (".git", "Git repository metadata"),
+            ("node_modules", "Node.js dependencies"),
+            ("target", "Rust Cargo build artifacts"),
+            ("dist", "Frontend build output"),
+            ("build", "Build output directory"),
+            (".venv", "Python virtual environment"),
+            ("venv", "Python virtual environment"),
+            ("__pycache__", "Python bytecode cache"),
+            (".cache", "Local tool caches"),
+        ];
+        for (idx, (pat, desc)) in dir_items.iter().enumerate() {
+            rules.push(ExclusionRule {
+                id: format!("rec-dir-{idx}"),
+                enabled: true,
+                rule_type: ExclusionRuleType::DirName,
+                pattern: (*pat).to_string(),
+                case_sensitive: true,
+                description: Some((*desc).to_string()),
+            });
+        }
+        let file_items = [
+            (".env", "Environment variables file (may contain secrets)"),
+            ("id_rsa", "SSH private key"),
+            ("id_ed25519", "SSH private key"),
+            ("credentials.json", "Credentials file"),
+            ("secrets.json", "Secrets file"),
+        ];
+        for (idx, (pat, desc)) in file_items.iter().enumerate() {
+            rules.push(ExclusionRule {
+                id: format!("rec-file-{idx}"),
+                enabled: true,
+                rule_type: ExclusionRuleType::FileName,
+                pattern: (*pat).to_string(),
+                case_sensitive: true,
+                description: Some((*desc).to_string()),
+            });
+        }
+        let glob_items = [(".env.*", "Environment variant files (may contain secrets)")];
+        for (idx, (pat, desc)) in glob_items.iter().enumerate() {
+            rules.push(ExclusionRule {
+                id: format!("rec-glob-{idx}"),
+                enabled: true,
+                rule_type: ExclusionRuleType::Glob,
+                pattern: (*pat).to_string(),
+                case_sensitive: true,
+                description: Some((*desc).to_string()),
+            });
+        }
+        let ext_items = [
+            ("pem", "Certificate / private key"),
+            ("key", "Private key file"),
+            ("p12", "PKCS#12 certificate bundle"),
+            ("pfx", "PFX certificate bundle"),
+            ("kdbx", "KeePass password database"),
+        ];
+        for (idx, (pat, desc)) in ext_items.iter().enumerate() {
+            rules.push(ExclusionRule {
+                id: format!("rec-ext-{idx}"),
+                enabled: true,
+                rule_type: ExclusionRuleType::Extension,
+                pattern: (*pat).to_string(),
+                case_sensitive: false,
+                description: Some((*desc).to_string()),
+            });
+        }
+        Self {
+            excluded_dirs: Vec::new(),
+            excluded_files: Vec::new(),
+            excluded_extensions: Vec::new(),
+            excluded_prefixes: Vec::new(),
+            rules,
+        }
+    }
+}
+
+/// Pooling strategy for local ONNX embedding models.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelPooling {
+    #[default]
+    Auto,
+    Cls,
+    Mean,
+}
+
+/// Configurable local ONNX embedding model profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModelProfile {
+    pub model_id: String,
+    pub model_dir: Option<String>,
+    pub expected_sha256: Option<String>,
+    pub pooling: ModelPooling,
+    pub normalize: bool,
+    pub query_prefix: Option<String>,
+    pub max_length: usize,
+}
+
+impl Default for ModelProfile {
     fn default() -> Self {
         Self {
-            excluded_dirs: vec![
-                ".git",
-                "node_modules",
-                "target",
-                "dist",
-                "build",
-                ".venv",
-                "venv",
-                "__pycache__",
-                ".cache",
-                "tmp",
-                ".tmp",
-                ".pytest_cache",
-                ".mypy_cache",
-                ".next",
-                ".nuxt",
-            ]
-            .into_iter()
-            .map(str::to_string)
-            .collect(),
-            excluded_files: vec![
-                ".env",
-                ".DS_Store",
-                "Thumbs.db",
-                "id_rsa",
-                "id_ed25519",
-                "id_ecdsa",
-                "id_dsa",
-                ".npmrc",
-                ".pypirc",
-                ".netrc",
-                "credentials.json",
-                "secrets.json",
-            ]
-            .into_iter()
-            .map(str::to_string)
-            .collect(),
-            excluded_extensions: vec!["pem", "key", "p12", "pfx", "kdbx", "tmp", "swp"]
-                .into_iter()
-                .map(str::to_string)
-                .collect(),
-            excluded_prefixes: vec![".env."].into_iter().map(str::to_string).collect(),
+            model_id: DEFAULT_MODEL_ID.to_string(),
+            model_dir: None,
+            expected_sha256: Some(DEFAULT_MODEL_ONNX_SHA256.to_string()),
+            pooling: ModelPooling::Auto,
+            normalize: true,
+            query_prefix: Some(
+                "Represent this sentence for searching relevant passages: ".to_string(),
+            ),
+            max_length: 512,
         }
     }
 }
@@ -171,6 +283,7 @@ pub struct LauncherSettings {
     pub exclusions: ExclusionConfig,
     pub model_dir: Option<String>,
     pub expected_model_sha256: Option<String>,
+    pub model_profile: ModelProfile,
     pub embedding_batch_size: usize,
     pub chunk_config: ChunkConfig,
     pub monitoring_enabled: bool,
@@ -191,6 +304,7 @@ impl Default for LauncherSettings {
             exclusions: ExclusionConfig::default(),
             model_dir: None,
             expected_model_sha256: Some(DEFAULT_MODEL_ONNX_SHA256.to_string()),
+            model_profile: ModelProfile::default(),
             embedding_batch_size: 16,
             chunk_config: ChunkConfig::default(),
             monitoring_enabled: true,

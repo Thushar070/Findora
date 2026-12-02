@@ -1,6 +1,6 @@
 //! Root validation, exclusion matching, and safe Linux filesystem discovery.
 
-use findora_common::{EntryType, ExclusionConfig, FindoraError};
+use findora_common::{EntryType, ExclusionConfig, ExclusionRule, ExclusionRuleType, FindoraError};
 use findora_storage::DiscoveredEntry;
 use std::collections::{HashSet, VecDeque};
 use std::ffi::OsStr;
@@ -101,13 +101,58 @@ pub fn validate_root_candidate(
     })
 }
 
-/// Fast lookup matcher for directory and file exclusions.
+/// Fast lookup matcher for directory, file, extension, and glob exclusions.
 #[derive(Debug, Clone)]
 pub struct ExclusionMatcher {
     dirs: HashSet<String>,
     files: HashSet<String>,
     extensions: HashSet<String>,
     prefixes: Vec<String>,
+    rules: Vec<ExclusionRule>,
+}
+
+fn glob_match(pattern: &str, text: &str, case_sensitive: bool) -> bool {
+    let p: Vec<char> = if case_sensitive {
+        pattern.chars().collect()
+    } else {
+        pattern.to_lowercase().chars().collect()
+    };
+    let t: Vec<char> = if case_sensitive {
+        text.chars().collect()
+    } else {
+        text.to_lowercase().chars().collect()
+    };
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_p, mut star_t) = (None::<usize>, 0usize);
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_p = Some(pi);
+            star_t = ti;
+            pi += 1;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn eq_str(a: &str, b: &str, case_sensitive: bool) -> bool {
+    if case_sensitive {
+        a == b
+    } else {
+        a.eq_ignore_ascii_case(b)
+    }
 }
 
 impl ExclusionMatcher {
@@ -120,9 +165,11 @@ impl ExclusionMatcher {
             extensions: cfg
                 .excluded_extensions
                 .iter()
-                .map(|e| e.to_ascii_lowercase())
+                .map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase())
+                .filter(|e| !e.is_empty())
                 .collect(),
             prefixes: cfg.excluded_prefixes.clone(),
+            rules: cfg.rules.iter().filter(|r| r.enabled).cloned().collect(),
         }
     }
 
@@ -130,7 +177,29 @@ impl ExclusionMatcher {
     #[must_use]
     pub fn is_dir_excluded(&self, name: &OsStr) -> bool {
         let s = name.to_string_lossy();
-        self.dirs.contains(s.as_ref())
+        if self.dirs.contains(s.as_ref()) {
+            return true;
+        }
+        for rule in &self.rules {
+            let pat = rule.pattern.trim();
+            if pat.is_empty() {
+                continue;
+            }
+            match rule.rule_type {
+                ExclusionRuleType::DirName
+                    if eq_str(s.as_ref(), pat.trim_end_matches('/'), rule.case_sensitive) =>
+                {
+                    return true;
+                }
+                ExclusionRuleType::Glob
+                    if glob_match(pat.trim_end_matches('/'), s.as_ref(), rule.case_sensitive) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        false
     }
 
     /// Returns true if a file with `name` should be skipped.
@@ -143,10 +212,81 @@ impl ExclusionMatcher {
         if self.prefixes.iter().any(|p| s.starts_with(p.as_str())) {
             return true;
         }
-        if let Some(ext) = Path::new(name).extension() {
-            let ext_lower = ext.to_string_lossy().to_ascii_lowercase();
-            if self.extensions.contains(&ext_lower) {
+        let ext_opt = Path::new(name)
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase());
+        if let Some(ref ext_lower) = ext_opt
+            && self.extensions.contains(ext_lower)
+        {
+            return true;
+        }
+        for rule in &self.rules {
+            let pat = rule.pattern.trim();
+            if pat.is_empty() {
+                continue;
+            }
+            match rule.rule_type {
+                ExclusionRuleType::FileName => {
+                    if eq_str(s.as_ref(), pat, rule.case_sensitive) {
+                        return true;
+                    }
+                }
+                ExclusionRuleType::Extension => {
+                    let clean_pat = pat.trim_start_matches('.').trim_start_matches("*.");
+                    if let Some(ext_raw) = Path::new(name).extension().map(|e| e.to_string_lossy())
+                        && eq_str(ext_raw.as_ref(), clean_pat, rule.case_sensitive)
+                    {
+                        return true;
+                    }
+                }
+                ExclusionRuleType::Glob => {
+                    if glob_match(pat, s.as_ref(), rule.case_sensitive) {
+                        return true;
+                    }
+                }
+                ExclusionRuleType::ExactPath | ExclusionRuleType::DirName => {}
+            }
+        }
+        false
+    }
+
+    /// Returns true if an entry at `rel_path` (relative to root) matches any rule.
+    #[must_use]
+    pub fn is_entry_excluded(&self, rel_path: &str, name: &OsStr, is_dir: bool) -> bool {
+        if is_dir {
+            if self.is_dir_excluded(name) {
                 return true;
+            }
+        } else if self.is_file_excluded(name) {
+            return true;
+        }
+        let norm_rel = rel_path.trim_start_matches('/');
+        for rule in &self.rules {
+            let pat = rule
+                .pattern
+                .trim()
+                .trim_start_matches("./")
+                .trim_start_matches('/');
+            if pat.is_empty() {
+                continue;
+            }
+            match rule.rule_type {
+                ExclusionRuleType::ExactPath => {
+                    let clean_pat = pat.trim_end_matches('/');
+                    if eq_str(norm_rel, clean_pat, rule.case_sensitive)
+                        || (norm_rel.len() > clean_pat.len()
+                            && eq_str(&norm_rel[..clean_pat.len()], clean_pat, rule.case_sensitive)
+                            && norm_rel.as_bytes()[clean_pat.len()] == b'/')
+                    {
+                        return true;
+                    }
+                }
+                ExclusionRuleType::Glob
+                    if pat.contains('/') && glob_match(pat, norm_rel, rule.case_sensitive) =>
+                {
+                    return true;
+                }
+                _ => {}
             }
         }
         false
@@ -307,7 +447,7 @@ where
                     device_id: Some(sym_meta.dev() as i64),
                 });
             } else if ft.is_dir() {
-                if exclusions.is_dir_excluded(&file_name) {
+                if exclusions.is_entry_excluded(&rel_str, &file_name, true) {
                     continue;
                 }
                 let dir_id = (sym_meta.dev(), sym_meta.ino());
@@ -331,7 +471,7 @@ where
                     device_id: Some(sym_meta.dev() as i64),
                 });
             } else if ft.is_file() {
-                if exclusions.is_file_excluded(&file_name) {
+                if exclusions.is_entry_excluded(&rel_str, &file_name, false) {
                     continue;
                 }
                 summary.files_discovered += 1;
@@ -466,7 +606,7 @@ mod tests {
         )
         .expect("chmod 000");
 
-        let matcher = ExclusionMatcher::from_config(&ExclusionConfig::default());
+        let matcher = ExclusionMatcher::from_config(&ExclusionConfig::recommended());
         let stop = AtomicBool::new(false);
         let mut collected = Vec::new();
         let summary = discover_root(&root, &matcher, &stop, |batch| {
@@ -515,12 +655,74 @@ mod tests {
         for i in 0..300 {
             std::fs::write(base.join(format!("f_{i}.txt")), b"x").expect("write");
         }
-        let matcher = ExclusionMatcher::from_config(&ExclusionConfig::default());
+        let matcher = ExclusionMatcher::from_config(&ExclusionConfig::recommended());
         let stop = AtomicBool::new(true);
         let summary = discover_root(&base, &matcher, &stop, |_| Ok(true)).expect("discover");
         assert!(summary.cancelled);
         assert_eq!(summary.files_discovered, 0);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn default_exclusions_do_not_silently_hide_env_or_project_files() {
+        let base = fresh_temp_dir("findora_fs_no_silent_env");
+        std::fs::write(base.join(".env"), b"PORT=3000").expect("write .env");
+        std::fs::write(base.join("credentials.json"), b"{}").expect("write cred");
+        std::fs::write(base.join("notes.txt"), b"hello").expect("write notes");
+
+        let matcher = ExclusionMatcher::from_config(&ExclusionConfig::default());
+        let stop = AtomicBool::new(false);
+        let mut collected = Vec::new();
+        discover_root(&base, &matcher, &stop, |batch| {
+            collected.extend_from_slice(batch);
+            Ok(true)
+        })
+        .expect("discover");
+
+        let names: HashSet<String> = collected.iter().map(|e| e.name.clone()).collect();
+        assert!(names.contains(".env"), ".env must NOT be silently excluded");
+        assert!(names.contains("credentials.json"));
+        assert!(names.contains("notes.txt"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn user_defined_exclusion_rules_support_all_rule_types_and_toggling() {
+        let cfg = ExclusionConfig {
+            rules: vec![
+                ExclusionRule {
+                    id: "r1".into(),
+                    enabled: true,
+                    rule_type: ExclusionRuleType::ExactPath,
+                    pattern: "secrets/api.txt".into(),
+                    case_sensitive: true,
+                    description: None,
+                },
+                ExclusionRule {
+                    id: "r2".into(),
+                    enabled: true,
+                    rule_type: ExclusionRuleType::Glob,
+                    pattern: "*.log".into(),
+                    case_sensitive: false,
+                    description: None,
+                },
+                ExclusionRule {
+                    id: "r3".into(),
+                    enabled: false,
+                    rule_type: ExclusionRuleType::FileName,
+                    pattern: ".env".into(),
+                    case_sensitive: true,
+                    description: None,
+                },
+            ],
+            ..ExclusionConfig::default()
+        };
+        let matcher = ExclusionMatcher::from_config(&cfg);
+        assert!(matcher.is_entry_excluded("secrets/api.txt", OsStr::new("api.txt"), false));
+        assert!(!matcher.is_entry_excluded("other/api.txt", OsStr::new("api.txt"), false));
+        assert!(matcher.is_entry_excluded("app.LOG", OsStr::new("app.LOG"), false));
+        assert!(!matcher.is_entry_excluded(".env", OsStr::new(".env"), false));
     }
 }

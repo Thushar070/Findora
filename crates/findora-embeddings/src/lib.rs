@@ -6,15 +6,14 @@ use fastembed::{
     InitOptionsUserDefined, Pooling, TextEmbedding, TokenizerFiles, UserDefinedEmbeddingModel,
 };
 use findora_common::{
-    DEFAULT_MODEL_DIMS, DEFAULT_MODEL_ID, DEFAULT_MODEL_VERSION, FindoraError, ModelStatus,
+    DEFAULT_MODEL_DIMS, DEFAULT_MODEL_ID, DEFAULT_MODEL_VERSION, FindoraError, ModelPooling,
+    ModelProfile, ModelStatus,
 };
 use std::path::Path;
 
 /// Official BAAI/bge-small-en-v1.5 query instruction prefix.
 /// Documents/passages are encoded without a prefix; retrieval queries use this prefix.
 pub const BGE_QUERY_PREFIX: &str = "Represent this sentence for searching relevant passages: ";
-
-const MODEL_LICENSE: &str = "MIT (BAAI/bge-small-en-v1.5)";
 
 const REQUIRED_FILES: [&str; 5] = [
     "model.onnx",
@@ -35,21 +34,40 @@ pub fn normalize_l2(vec: &mut [f32]) {
     }
 }
 
-/// Inspects `dir` for required local model files, config dimensions, and SHA-256 verification.
-/// Never initiates any network request.
+fn resolve_pooling(pooling: ModelPooling, model_id: &str) -> Pooling {
+    match pooling {
+        ModelPooling::Cls => Pooling::Cls,
+        ModelPooling::Mean => Pooling::Mean,
+        ModelPooling::Auto => {
+            if model_id.to_ascii_lowercase().contains("bge") {
+                Pooling::Cls
+            } else {
+                Pooling::Mean
+            }
+        }
+    }
+}
+
+/// Inspects `dir` against `profile` for required local ONNX model files, dynamic dimensions,
+/// and optional SHA-256 verification. Never initiates any network request.
 #[must_use]
-pub fn inspect_model_dir(dir: &Path, expected_sha256: Option<&str>) -> ModelStatus {
+pub fn inspect_model_profile(dir: &Path, profile: &ModelProfile) -> ModelStatus {
     let dir_str = dir.to_string_lossy().into_owned();
+    let model_id = if profile.model_id.trim().is_empty() {
+        DEFAULT_MODEL_ID.to_string()
+    } else {
+        profile.model_id.trim().to_string()
+    };
     let mut base = ModelStatus {
         installed: false,
         loaded: false,
-        model_id: DEFAULT_MODEL_ID.to_string(),
+        model_id: model_id.clone(),
         model_version: DEFAULT_MODEL_VERSION.to_string(),
         dimensions: DEFAULT_MODEL_DIMS,
         model_dir: dir_str,
         verified: false,
         sha256: None,
-        license: MODEL_LICENSE.to_string(),
+        license: format!("Local ONNX ({model_id})"),
         error: None,
     };
 
@@ -66,16 +84,23 @@ pub fn inspect_model_dir(dir: &Path, expected_sha256: Option<&str>) -> ModelStat
         }
     }
 
-    // Verify config.json hidden_size matches expected dimensions
     match std::fs::read_to_string(dir.join("config.json")) {
         Ok(cfg_str) => match serde_json::from_str::<serde_json::Value>(&cfg_str) {
             Ok(val) => {
                 let dims = val.get("hidden_size").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                if dims != DEFAULT_MODEL_DIMS {
+                if !(64..=4096).contains(&dims) {
                     base.error = Some(format!(
-                        "model dimension mismatch in config.json: expected {DEFAULT_MODEL_DIMS}, found {dims}"
+                        "unsupported or missing hidden_size in config.json: found {dims} (expected 64..=4096)"
                     ));
                     return base;
+                }
+                base.dimensions = dims;
+                if let Some(arch) = val
+                    .get("model_type")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    base.model_version = arch.to_string();
                 }
             }
             Err(e) => {
@@ -100,7 +125,7 @@ pub fn inspect_model_dir(dir: &Path, expected_sha256: Option<&str>) -> ModelStat
     base.installed = true;
     base.sha256 = Some(actual_sha.clone());
 
-    if let Some(expected) = expected_sha256 {
+    if let Some(ref expected) = profile.expected_sha256 {
         let exp_clean = expected.trim().to_ascii_lowercase();
         if !exp_clean.is_empty() && actual_sha != exp_clean {
             base.error = Some(format!(
@@ -114,20 +139,32 @@ pub fn inspect_model_dir(dir: &Path, expected_sha256: Option<&str>) -> ModelStat
     base
 }
 
+/// Inspects `dir` for the default model profile.
+#[must_use]
+pub fn inspect_model_dir(dir: &Path, expected_sha256: Option<&str>) -> ModelStatus {
+    let profile = ModelProfile {
+        expected_sha256: expected_sha256.map(str::to_string),
+        ..ModelProfile::default()
+    };
+    inspect_model_profile(dir, &profile)
+}
+
 /// Offline ONNX embedding engine backed by local model & tokenizer files.
 pub struct LocalEmbeddingEngine {
     model: TextEmbedding,
     dimensions: usize,
+    normalize: bool,
+    query_prefix: Option<String>,
     status: ModelStatus,
 }
 
 impl LocalEmbeddingEngine {
-    /// Verifies and loads a local model from `dir` without making any network calls.
-    pub fn load_from_dir(
+    /// Verifies, loads, and sample-tests a local model from `dir` using `profile`.
+    pub fn load_from_profile(
         dir: &Path,
-        expected_sha256: Option<&str>,
+        profile: &ModelProfile,
     ) -> Result<(Self, ModelStatus), FindoraError> {
-        let mut status = inspect_model_dir(dir, expected_sha256);
+        let mut status = inspect_model_profile(dir, profile);
         if let Some(ref err) = status.error {
             return Err(FindoraError::ModelUnavailable(err.clone()));
         }
@@ -158,23 +195,62 @@ impl LocalEmbeddingEngine {
             )?,
         };
 
+        let pooling = resolve_pooling(profile.pooling, &status.model_id);
         let user_model =
-            UserDefinedEmbeddingModel::new(onnx_file, tokenizer_files).with_pooling(Pooling::Cls);
-        let model =
+            UserDefinedEmbeddingModel::new(onnx_file, tokenizer_files).with_pooling(pooling);
+        let mut model =
             TextEmbedding::try_new_from_user_defined(user_model, InitOptionsUserDefined::default())
                 .map_err(|e| {
                     FindoraError::ModelUnavailable(format!("ONNX runtime load failed: {e}"))
                 })?;
 
+        // Run a sample inference to verify tensor compatibility and actual output dimensions
+        let probe = model
+            .embed(vec!["Findora model validation test"], None)
+            .map_err(|e| {
+                FindoraError::ModelUnavailable(format!("sample inference validation failed: {e}"))
+            })?;
+        let actual_dims = probe.first().map(|v| v.len()).unwrap_or(0);
+        if actual_dims == 0 {
+            return Err(FindoraError::ModelUnavailable(
+                "sample inference returned empty embedding vector".to_string(),
+            ));
+        }
+        if actual_dims != status.dimensions {
+            return Err(FindoraError::ModelUnavailable(format!(
+                "output tensor dimension mismatch: config.json says {}, inference produced {}",
+                status.dimensions, actual_dims
+            )));
+        }
+
         status.loaded = true;
         Ok((
             Self {
                 model,
-                dimensions: DEFAULT_MODEL_DIMS,
+                dimensions: actual_dims,
+                normalize: profile.normalize,
+                query_prefix: profile
+                    .query_prefix
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
                 status: status.clone(),
             },
             status,
         ))
+    }
+
+    /// Verifies and loads a local model from `dir` using the default profile.
+    pub fn load_from_dir(
+        dir: &Path,
+        expected_sha256: Option<&str>,
+    ) -> Result<(Self, ModelStatus), FindoraError> {
+        let profile = ModelProfile {
+            expected_sha256: expected_sha256.map(str::to_string),
+            ..ModelProfile::default()
+        };
+        Self::load_from_profile(dir, &profile)
     }
 
     /// Returns the model status snapshot.
@@ -189,7 +265,7 @@ impl LocalEmbeddingEngine {
         self.dimensions
     }
 
-    /// Embeds a single natural-language search query using the BGE query prefix.
+    /// Embeds a single natural-language search query using the configured query prefix (if any).
     pub fn embed_query(&mut self, query: &str) -> Result<Vec<f32>, FindoraError> {
         let trimmed = query.trim();
         if trimmed.is_empty() {
@@ -197,13 +273,16 @@ impl LocalEmbeddingEngine {
                 "cannot embed an empty query".to_string(),
             ));
         }
-        let prefixed = format!("{BGE_QUERY_PREFIX}{trimmed}");
-        let mut vecs = self.embed_documents(&[prefixed.as_str()])?;
+        let input = match &self.query_prefix {
+            Some(prefix) => format!("{prefix} {trimmed}"),
+            None => trimmed.to_string(),
+        };
+        let mut vecs = self.embed_documents(&[input.as_str()])?;
         vecs.pop()
             .ok_or_else(|| FindoraError::ModelUnavailable("empty embedding output".to_string()))
     }
 
-    /// Embeds a batch of document passages (no query prefix), validating dimensions and L2-normalizing.
+    /// Embeds a batch of document passages (no query prefix), validating dimensions and optionally L2-normalizing.
     pub fn embed_documents(&mut self, docs: &[&str]) -> Result<Vec<Vec<f32>>, FindoraError> {
         if docs.is_empty() {
             return Ok(Vec::new());
@@ -229,7 +308,9 @@ impl LocalEmbeddingEngine {
                     emb.len()
                 )));
             }
-            normalize_l2(emb);
+            if self.normalize {
+                normalize_l2(emb);
+            }
         }
 
         Ok(embeddings)
@@ -260,21 +341,32 @@ mod tests {
         let missing = base.join("missing");
         assert!(LocalEmbeddingEngine::load_from_dir(&missing, None).is_err());
 
-        // 2. Wrong dimensions in config.json
+        // 2. Unsupported dimensions in config.json (outside 64..=4096)
         let bad_dims = base.join("bad_dims");
         std::fs::create_dir_all(&bad_dims).expect("mkdir");
         for f in REQUIRED_FILES {
             std::fs::write(bad_dims.join(f), b"{}").expect("write");
         }
-        std::fs::write(bad_dims.join("config.json"), r#"{"hidden_size": 768}"#).expect("cfg");
+        std::fs::write(bad_dims.join("config.json"), r#"{"hidden_size": 8}"#).expect("cfg");
         let st_dims = inspect_model_dir(&bad_dims, None);
         assert!(!st_dims.verified);
         assert!(
             st_dims
                 .error
                 .unwrap_or_default()
-                .contains("dimension mismatch")
+                .contains("unsupported or missing hidden_size")
         );
+
+        // 2b. Custom 768-dim model is accepted by inspect_model_profile
+        std::fs::write(bad_dims.join("config.json"), r#"{"hidden_size": 768}"#).expect("cfg768");
+        let custom_profile = ModelProfile {
+            model_id: "custom/768-model".to_string(),
+            expected_sha256: None,
+            ..ModelProfile::default()
+        };
+        let st_768 = inspect_model_profile(&bad_dims, &custom_profile);
+        assert!(st_768.verified);
+        assert_eq!(st_768.dimensions, 768);
 
         // 3. Invalid checksum
         let bad_sha = base.join("bad_sha");

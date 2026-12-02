@@ -3,11 +3,45 @@ export type ShortcutStatus =
   | { kind: "connected"; trigger: string }
   | { kind: "unavailable"; reason: string };
 
+export type ExclusionRuleType =
+  | "exact_path"
+  | "file_name"
+  | "dir_name"
+  | "extension"
+  | "glob";
+
+export interface ExclusionRule {
+  id: string;
+  enabled: boolean;
+  rule_type: ExclusionRuleType;
+  pattern: string;
+  case_sensitive: boolean;
+  description: string | null;
+}
+
 export interface ExclusionConfig {
   excluded_dirs: string[];
   excluded_files: string[];
   excluded_extensions: string[];
   excluded_prefixes: string[];
+  rules: ExclusionRule[];
+}
+
+export type ModelPooling = "auto" | "cls" | "mean";
+
+export interface ModelProfile {
+  model_id: string;
+  model_dir: string | null;
+  expected_sha256: string | null;
+  pooling: ModelPooling;
+  normalize: boolean;
+  query_prefix: string | null;
+  max_length: number;
+}
+
+export interface SwitchModelResponse {
+  status: ModelStatus;
+  needs_reembed: boolean;
 }
 
 export interface ChunkConfig {
@@ -30,6 +64,7 @@ export interface LauncherSettings {
   exclusions: ExclusionConfig;
   model_dir: string | null;
   expected_model_sha256: string | null;
+  model_profile: ModelProfile;
   embedding_batch_size: number;
   chunk_config: ChunkConfig;
   monitoring_enabled: boolean;
