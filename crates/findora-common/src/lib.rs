@@ -593,6 +593,28 @@ pub fn redact_path_for_diagnostics(raw_path: &str, home_dir: Option<&str>) -> St
     format!("<PATH>/.../{leaf}")
 }
 
+/// Redacts home paths and usernames from arbitrary diagnostic error/status strings.
+#[must_use]
+pub fn redact_text_for_diagnostics(
+    text: &str,
+    home_dir: Option<&str>,
+    username: Option<&str>,
+) -> String {
+    let mut out = text.to_string();
+    if let Some(home) = home_dir.map(|h| h.trim_end_matches('/'))
+        && !home.is_empty()
+    {
+        out = out.replace(home, "<HOME>");
+    }
+    if let Some(user) = username
+        && !user.is_empty()
+    {
+        out = out.replace(&format!("/home/{user}"), "<HOME>");
+        out = out.replace(user, "<USER>");
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -671,6 +693,14 @@ mod tests {
         assert_eq!(
             redact_path_for_diagnostics("/mnt/data/secret/project", Some("/home/alice")),
             "<PATH>/.../project"
+        );
+        assert_eq!(
+            redact_text_for_diagnostics(
+                "portal failed for /home/alice/docs owned by alice",
+                Some("/home/alice"),
+                Some("alice")
+            ),
+            "portal failed for <HOME>/docs owned by <USER>"
         );
     }
 }

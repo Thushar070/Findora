@@ -107,6 +107,38 @@ pub struct StoredSearchHit {
 /// Tuple returned by [`Storage::get_root_sync_state`].
 pub type RootSyncStateRow = (Option<i64>, Option<i64>, bool, i64, Option<String>);
 
+/// Database consistency & integrity check report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConsistencyReport {
+    pub sqlite_integrity_ok: bool,
+    pub orphaned_contents: i64,
+    pub orphaned_fts: i64,
+    pub missing_fts: i64,
+    pub orphaned_chunks: i64,
+    pub orphaned_vectors: i64,
+    pub orphaned_symbols: i64,
+    pub orphaned_relationships: i64,
+    pub orphaned_sections: i64,
+    pub stale_sync_states: i64,
+}
+
+impl ConsistencyReport {
+    /// Returns true if SQLite integrity is OK and zero orphaned/missing index rows exist.
+    #[must_use]
+    pub fn is_clean(&self) -> bool {
+        self.sqlite_integrity_ok
+            && self.orphaned_contents == 0
+            && self.orphaned_fts == 0
+            && self.missing_fts == 0
+            && self.orphaned_chunks == 0
+            && self.orphaned_vectors == 0
+            && self.orphaned_symbols == 0
+            && self.orphaned_relationships == 0
+            && self.orphaned_sections == 0
+            && self.stale_sync_states == 0
+    }
+}
+
 /// Candidate file awaiting chunking & embedding generation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EmbeddingCandidate {
@@ -2278,6 +2310,86 @@ impl Storage {
 
         Ok(row.unwrap_or((None, None, true, 0, None)))
     }
+
+    fn count_query(&self, sql: &str) -> Result<i64, FindoraError> {
+        self.conn
+            .query_row(sql, [], |r| r.get(0))
+            .map_err(map_sqlite_err)
+    }
+
+    /// Checks SQLite `PRAGMA integrity_check` and cross-table index consistency.
+    pub fn verify_consistency(&self) -> Result<ConsistencyReport, FindoraError> {
+        let integrity: String = self
+            .conn
+            .query_row("PRAGMA integrity_check(1)", [], |r| r.get(0))
+            .map_err(map_sqlite_err)?;
+
+        Ok(ConsistencyReport {
+            sqlite_integrity_ok: integrity.eq_ignore_ascii_case("ok"),
+            orphaned_contents: self.count_query(
+                "SELECT COUNT(*) FROM entry_contents WHERE entry_id NOT IN (SELECT id FROM entries)",
+            )?,
+            orphaned_fts: self.count_query(
+                "SELECT COUNT(*) FROM entries_fts WHERE rowid NOT IN (SELECT id FROM entries)",
+            )?,
+            missing_fts: self.count_query(
+                "SELECT COUNT(*) FROM entries WHERE id NOT IN (SELECT rowid FROM entries_fts)",
+            )?,
+            orphaned_chunks: self.count_query(
+                "SELECT COUNT(*) FROM chunks WHERE entry_id NOT IN (SELECT id FROM entries)",
+            )?,
+            orphaned_vectors: self.count_query(
+                "SELECT COUNT(*) FROM vec_chunks WHERE rowid NOT IN (SELECT id FROM chunks)",
+            )?,
+            orphaned_symbols: self.count_query(
+                "SELECT COUNT(*) FROM symbols WHERE entry_id NOT IN (SELECT id FROM entries)",
+            )?,
+            orphaned_relationships: self.count_query(
+                "SELECT COUNT(*) FROM symbol_relationships WHERE entry_id NOT IN (SELECT id FROM entries)",
+            )?,
+            orphaned_sections: self.count_query(
+                "SELECT COUNT(*) FROM document_sections WHERE entry_id NOT IN (SELECT id FROM entries)",
+            )?,
+            stale_sync_states: self.count_query(
+                "SELECT COUNT(*) FROM root_sync_state WHERE root_id NOT IN (SELECT id FROM roots)",
+            )?,
+        })
+    }
+
+    /// Safely repairs any orphaned index rows or stale FTS5 rows without touching user files.
+    pub fn repair_consistency(&mut self) -> Result<ConsistencyReport, FindoraError> {
+        let before = self.verify_consistency()?;
+        if before.is_clean() {
+            return Ok(before);
+        }
+
+        let tx = self.conn.transaction().map_err(map_sqlite_err)?;
+        tx.execute_batch(
+            "DELETE FROM entry_contents WHERE entry_id NOT IN (SELECT id FROM entries);
+             DELETE FROM vec_chunks WHERE rowid NOT IN (SELECT id FROM chunks);
+             DELETE FROM chunks WHERE entry_id NOT IN (SELECT id FROM entries);
+             DELETE FROM vec_chunks WHERE rowid NOT IN (SELECT id FROM chunks);
+             DELETE FROM symbols WHERE entry_id NOT IN (SELECT id FROM entries);
+             DELETE FROM symbol_relationships WHERE entry_id NOT IN (SELECT id FROM entries);
+             DELETE FROM document_sections WHERE entry_id NOT IN (SELECT id FROM entries);
+             DELETE FROM root_sync_state WHERE root_id NOT IN (SELECT id FROM roots);",
+        )
+        .map_err(map_sqlite_err)?;
+
+        if before.orphaned_fts > 0 || before.missing_fts > 0 {
+            tx.execute_batch(
+                "DELETE FROM entries_fts;
+                 INSERT INTO entries_fts(rowid, name, relative_path, content)
+                 SELECT e.id, e.name, e.relative_path, COALESCE(ec.extracted_text, '')
+                 FROM entries e
+                 LEFT JOIN entry_contents ec ON ec.entry_id = e.id;",
+            )
+            .map_err(map_sqlite_err)?;
+        }
+        tx.commit().map_err(map_sqlite_err)?;
+
+        self.verify_consistency()
+    }
 }
 
 fn escape_like(input: &str) -> String {
@@ -2733,5 +2845,39 @@ mod tests {
         assert!(rec_at.is_some());
         assert!(!needs_rec2);
         assert!(err2.is_none());
+    }
+
+    #[test]
+    fn consistency_check_and_repair_detects_and_fixes_orphaned_fts() {
+        let mut db = Storage::open_in_memory().expect("open");
+        let r1 = db.add_root("/tmp/r1", b"/tmp/r1", "r1").expect("r1");
+        let e1 = sample_entry("src/app.rs", "app.rs", EntryType::File);
+        let id1 = db
+            .upsert_single_entry(r1.id, &e1)
+            .expect("upsert")
+            .expect("id");
+
+        assert!(db.verify_consistency().expect("clean").is_clean());
+
+        // Simulate stale FTS5 row by inserting an orphan rowid directly
+        db.conn
+            .execute(
+                "INSERT INTO entries_fts(rowid, name, relative_path, content) VALUES (99999, 'ghost.rs', 'ghost.rs', 'ghost')",
+                [],
+            )
+            .expect("inject orphan fts");
+        let dirty = db.verify_consistency().expect("dirty");
+        assert!(!dirty.is_clean());
+        assert_eq!(dirty.orphaned_fts, 1);
+
+        let repaired = db.repair_consistency().expect("repair");
+        assert!(repaired.is_clean());
+
+        // Original entry remains searchable
+        let hits = db
+            .search_fts("app", &SearchFilters::default(), 10)
+            .expect("fts");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].entry_id, id1);
     }
 }

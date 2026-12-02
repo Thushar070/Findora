@@ -1300,6 +1300,7 @@ dependencies = [
  "findora-common",
  "findora-embeddings",
  "findora-extract",
+ "findora-parse",
  "findora-storage",
 ]
 

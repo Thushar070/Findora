@@ -1,6 +1,8 @@
 use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 const ACTIVATE_CMD: &[u8] = b"ACTIVATE\n";
 
@@ -48,7 +50,9 @@ pub fn bind_listener(socket_path: &Path) -> std::io::Result<UnixListener> {
     {
         std::fs::create_dir_all(parent)?;
     }
-    UnixListener::bind(socket_path)
+    let listener = UnixListener::bind(socket_path)?;
+    std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
 }
 
 /// Spawns a background thread that listens for activation commands from secondary instances.
@@ -60,6 +64,7 @@ where
         for stream_res in listener.incoming() {
             match stream_res {
                 Ok(mut stream) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
                     let mut buf = [0u8; 32];
                     if let Ok(n) = stream.read(&mut buf)
                         && buf[..n].starts_with(b"ACTIVATE")

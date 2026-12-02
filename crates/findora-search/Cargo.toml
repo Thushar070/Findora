@@ -12,3 +12,4 @@ findora-storage = { path = "../findora-storage" }
 [dev-dependencies]
 findora-embeddings = { path = "../findora-embeddings" }
 findora-extract = { path = "../findora-extract" }
+findora-parse = { path = "../findora-parse" }

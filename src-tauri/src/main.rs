@@ -12,7 +12,8 @@ use findora_common::{
     ChunkConfig, DEFAULT_MODEL_DIMS, DEFAULT_MODEL_ID, EmbeddingIndexStats, ExtractionConfig,
     LauncherSettings, ModelStatus, RootSummary, SearchFilters, SearchMode, SearchResponse,
     ShortcutStatus, SyncStatusPayload, default_database_path, default_settings_path, load_settings,
-    redact_path_for_diagnostics, save_settings, validate_shortcut_trigger,
+    redact_path_for_diagnostics, redact_text_for_diagnostics, save_settings,
+    validate_shortcut_trigger,
 };
 use findora_filesystem::validate_root_candidate;
 use findora_search::execute_hybrid_search;
@@ -721,6 +722,15 @@ fn export_diagnostics(state: State<'_, Arc<AppState>>) -> Result<String, String>
     };
     let home = std::env::var("HOME").ok();
     let home_ref = home.as_deref();
+    let user = std::env::var("USER").ok();
+    let user_ref = user.as_deref();
+
+    let redacted_shortcut = match &shortcut_status {
+        ShortcutStatus::Unavailable { reason } => ShortcutStatus::Unavailable {
+            reason: redact_text_for_diagnostics(reason, home_ref, user_ref),
+        },
+        other => other.clone(),
+    };
 
     let redacted_roots: Vec<serde_json::Value> = roots
         .iter()
@@ -748,7 +758,7 @@ fn export_diagnostics(state: State<'_, Arc<AppState>>) -> Result<String, String>
         "arch": std::env::consts::ARCH,
         "session_type": std::env::var("XDG_SESSION_TYPE").unwrap_or_else(|_| "unknown".to_string()),
         "desktop": std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_else(|_| "unknown".to_string()),
-        "shortcut_status": shortcut_status,
+        "shortcut_status": redacted_shortcut,
         "monitoring_enabled": settings.monitoring_enabled,
         "debounce_ms": settings.debounce_ms,
         "default_search_mode": settings.default_search_mode,

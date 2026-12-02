@@ -3,15 +3,25 @@ use findora_storage::Storage;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-/// Validates that `raw_path` exists and resolves inside a configured root before any desktop action.
+/// Validates that `raw_path` exists, is a regular file or directory, and resolves inside a configured root.
 pub fn validate_action_path(storage: &Storage, raw_path: &str) -> Result<PathBuf, FindoraError> {
     let candidate = Path::new(raw_path);
-    if !candidate.exists() {
-        return Err(FindoraError::Filesystem(format!(
+    let sym_meta = std::fs::symlink_metadata(candidate).map_err(|_| {
+        FindoraError::Filesystem(format!(
             "target no longer exists on disk (it may have been moved or deleted): {raw_path}"
+        ))
+    })?;
+    let canonical = storage.validate_path_in_roots(candidate)?;
+    let target_meta = std::fs::metadata(&canonical).map_err(|e| {
+        FindoraError::Filesystem(format!("cannot access validated target {raw_path}: {e}"))
+    })?;
+    if !(target_meta.is_file() || target_meta.is_dir()) {
+        return Err(FindoraError::Filesystem(format!(
+            "refusing action on non-regular filesystem object (type={:?}): {raw_path}",
+            sym_meta.file_type()
         )));
     }
-    storage.validate_path_in_roots(candidate)
+    Ok(canonical)
 }
 
 fn spawn_xdg_open(target: &Path) -> Result<(), String> {
