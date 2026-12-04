@@ -149,7 +149,9 @@ fn sync_watchers_to_settings(state: &AppState, settings: &LauncherSettings) -> R
 }
 
 #[tauri::command]
-async fn get_launcher_state(state: State<'_, Arc<AppState>>) -> Result<LauncherStatePayload, String> {
+async fn get_launcher_state(
+    state: State<'_, Arc<AppState>>,
+) -> Result<LauncherStatePayload, String> {
     let st = Arc::clone(&state);
     tauri::async_runtime::spawn_blocking(move || {
         let settings = st
@@ -239,13 +241,12 @@ async fn update_settings(
             st.index_generation.fetch_add(1, Ordering::Relaxed);
         }
         if shortcut_changed {
-            let next_trig = if new_settings.shortcut_enabled
-                && !new_settings.shortcut.trim().is_empty()
-            {
-                Some(new_settings.shortcut.clone())
-            } else {
-                None
-            };
+            let next_trig =
+                if new_settings.shortcut_enabled && !new_settings.shortcut.trim().is_empty() {
+                    Some(new_settings.shortcut.clone())
+                } else {
+                    None
+                };
             let _ = st.shortcut_tx.send(next_trig);
         }
         if watcher_settings_changed {
@@ -293,7 +294,10 @@ fn set_monitoring_enabled(
 }
 
 #[tauri::command]
-async fn trigger_root_reconcile(state: State<'_, Arc<AppState>>, root_id: i64) -> Result<(), String> {
+async fn trigger_root_reconcile(
+    state: State<'_, Arc<AppState>>,
+    root_id: i64,
+) -> Result<(), String> {
     let st = Arc::clone(&state);
     tauri::async_runtime::spawn_blocking(move || {
         let root = {
@@ -945,7 +949,9 @@ fn unload_model(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<Model
 }
 
 #[tauri::command]
-async fn get_embedding_stats(state: State<'_, Arc<AppState>>) -> Result<EmbeddingIndexStats, String> {
+async fn get_embedding_stats(
+    state: State<'_, Arc<AppState>>,
+) -> Result<EmbeddingIndexStats, String> {
     let st = Arc::clone(&state);
     tauri::async_runtime::spawn_blocking(move || {
         let ms = st
@@ -1262,7 +1268,8 @@ fn main() {
         Storage::open(&db_path).expect("failed to open Findora SQLite database"),
     ));
     let read_storage = Arc::new(Mutex::new(
-        Storage::open_read_only(&db_path).expect("failed to open Findora read-only SQLite connection"),
+        Storage::open_read_only(&db_path)
+            .expect("failed to open Findora read-only SQLite connection"),
     ));
     let coordinator = Arc::new(ScanCoordinator::default());
     let emb_coordinator = Arc::new(EmbeddingCoordinator::default());
@@ -1278,13 +1285,12 @@ fn main() {
     } else {
         ModelRuntime::unconfigured()
     }));
-    let initial_shortcut = if initial_settings.shortcut_enabled
-        && !initial_settings.shortcut.trim().is_empty()
-    {
-        Some(initial_settings.shortcut.clone())
-    } else {
-        None
-    };
+    let initial_shortcut =
+        if initial_settings.shortcut_enabled && !initial_settings.shortcut.trim().is_empty() {
+            Some(initial_settings.shortcut.clone())
+        } else {
+            None
+        };
     let initial_shortcut_status = if initial_shortcut.is_some() {
         ShortcutStatus::Registering
     } else {

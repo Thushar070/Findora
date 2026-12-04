@@ -601,11 +601,9 @@ pub fn detect_shortcut_conflict(trigger: &str) -> Option<String> {
         "ctrl+c" | "ctrl+v" | "ctrl+x" | "ctrl+z" | "ctrl+a" | "ctrl+q" => Some(format!(
             "\"{trigger}\" conflicts with standard desktop editing/quit shortcuts."
         )),
-        "alt+f4" | "alt+tab" | "ctrl+alt+delete" | "ctrl+alt+l" | "super" | "meta" => {
-            Some(format!(
-                "\"{trigger}\" is commonly reserved by KDE Plasma / system session controls."
-            ))
-        }
+        "alt+f4" | "alt+tab" | "ctrl+alt+delete" | "ctrl+alt+l" | "super" | "meta" => Some(
+            format!("\"{trigger}\" is commonly reserved by KDE Plasma / system session controls."),
+        ),
         "ctrl+k" | "ctrl+t" | "ctrl+enter" | "ctrl+shift+c" | "ctrl+alt+c" | "ctrl+shift+f"
         | "ctrl+," | "f1" | "escape" | "esc" => Some(format!(
             "\"{trigger}\" is already used inside Findora for in-app navigation/actions."

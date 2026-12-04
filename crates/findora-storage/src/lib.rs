@@ -1278,17 +1278,14 @@ impl Storage {
             )
             .map_err(map_sqlite_err)?;
         let res = stmt
-            .query_row(
-                params![content_sha256, extractor_version, extension],
-                |r| {
-                    let st: String = r.get(0)?;
-                    Ok(CachedExtraction {
-                        status: ExtractionStatus::from_db(&st),
-                        extracted_text: r.get(1)?,
-                        error_message: r.get(2)?,
-                    })
-                },
-            )
+            .query_row(params![content_sha256, extractor_version, extension], |r| {
+                let st: String = r.get(0)?;
+                Ok(CachedExtraction {
+                    status: ExtractionStatus::from_db(&st),
+                    extracted_text: r.get(1)?,
+                    error_message: r.get(2)?,
+                })
+            })
             .optional()
             .map_err(map_sqlite_err)?;
         if res.is_some() {
@@ -1382,7 +1379,9 @@ impl Storage {
                     .map_err(map_sqlite_err)?;
                 let text_ref = item.extracted_text.as_deref().unwrap_or("");
                 if !text_ref.is_empty() || prev_text_len > 0 {
-                    fts_del.execute(params![item.entry_id]).map_err(map_sqlite_err)?;
+                    fts_del
+                        .execute(params![item.entry_id])
+                        .map_err(map_sqlite_err)?;
                     fts_ins
                         .execute(params![item.entry_id, name, relative_path, text_ref])
                         .map_err(map_sqlite_err)?;
@@ -2968,9 +2967,15 @@ impl Storage {
                 if exists.is_none() {
                     continue;
                 }
-                del_sym.execute(params![item.entry_id]).map_err(map_sqlite_err)?;
-                del_rel.execute(params![item.entry_id]).map_err(map_sqlite_err)?;
-                del_sec.execute(params![item.entry_id]).map_err(map_sqlite_err)?;
+                del_sym
+                    .execute(params![item.entry_id])
+                    .map_err(map_sqlite_err)?;
+                del_rel
+                    .execute(params![item.entry_id])
+                    .map_err(map_sqlite_err)?;
+                del_sec
+                    .execute(params![item.entry_id])
+                    .map_err(map_sqlite_err)?;
 
                 for s in &item.symbols {
                     ins_sym
@@ -3108,8 +3113,14 @@ impl Storage {
                 if vec.len() != dimensions {
                     continue;
                 }
-                stmt.execute(params![th, cache_key, dimensions as i64, vec.as_bytes(), now])
-                    .map_err(map_sqlite_err)?;
+                stmt.execute(params![
+                    th,
+                    cache_key,
+                    dimensions as i64,
+                    vec.as_bytes(),
+                    now
+                ])
+                .map_err(map_sqlite_err)?;
             }
         }
         tx.commit().map_err(map_sqlite_err)?;
@@ -3894,8 +3905,12 @@ mod tests {
 
         // Embedding cache reuse & model isolation
         let v = vec![0.25f32; 4];
-        db.store_embedding_cache_batch(&[("th1", v.as_slice()), ("th2", v.as_slice())], "modelA|v1|4", 4)
-            .expect("store emb cache");
+        db.store_embedding_cache_batch(
+            &[("th1", v.as_slice()), ("th2", v.as_slice())],
+            "modelA|v1|4",
+            4,
+        )
+        .expect("store emb cache");
         let got = db
             .lookup_embedding_cache_batch(&["th1", "th2"], "modelA|v1|4", 4)
             .expect("lookup emb");

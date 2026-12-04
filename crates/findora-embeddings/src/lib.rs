@@ -205,9 +205,10 @@ impl LocalEmbeddingEngine {
         let init_opts = InitOptionsUserDefined::new()
             .with_intra_threads(intra_threads)
             .with_max_length(max_len);
-        let mut model = TextEmbedding::try_new_from_user_defined(user_model, init_opts).map_err(
-            |e| FindoraError::ModelUnavailable(format!("ONNX runtime load failed: {e}")),
-        )?;
+        let mut model =
+            TextEmbedding::try_new_from_user_defined(user_model, init_opts).map_err(|e| {
+                FindoraError::ModelUnavailable(format!("ONNX runtime load failed: {e}"))
+            })?;
 
         // Run a sample inference to verify tensor compatibility and actual output dimensions
         let probe = model

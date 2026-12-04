@@ -673,12 +673,7 @@ impl BoundedQueryCache {
         self.entries.insert(key, resp);
     }
 
-    pub fn get_query_vec(
-        &mut self,
-        query: &str,
-        model_id: &str,
-        dims: usize,
-    ) -> Option<Vec<f32>> {
+    pub fn get_query_vec(&mut self, query: &str, model_id: &str, dims: usize) -> Option<Vec<f32>> {
         let k = (query.trim().to_string(), model_id.to_string(), dims);
         if let Some(v) = self.vec_entries.get(&k).cloned() {
             self.vec_order.retain(|x| x != &k);

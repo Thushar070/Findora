@@ -368,7 +368,8 @@ fn run_embedding_loop(
             }
 
             // Embed only cache-missing chunks in bounded mini-batches without holding SQLite lock.
-            let mut newly_computed: Vec<(String, Vec<f32>)> = Vec::with_capacity(missing_indices.len());
+            let mut newly_computed: Vec<(String, Vec<f32>)> =
+                Vec::with_capacity(missing_indices.len());
             for slice in missing_indices.chunks(batch_limit) {
                 if stop_flag.load(Ordering::Relaxed) {
                     failed_entry = true;

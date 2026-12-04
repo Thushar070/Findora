@@ -29,9 +29,17 @@ fn read_proc_mem_kb() -> (u64, u64) {
     if let Ok(s) = fs::read_to_string("/proc/self/smaps_rollup") {
         for line in s.lines() {
             if let Some(rest) = line.strip_prefix("Rss:") {
-                rss_kb = rest.split_whitespace().next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                rss_kb = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
             } else if let Some(rest) = line.strip_prefix("Pss:") {
-                pss_kb = rest.split_whitespace().next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                pss_kb = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
             }
         }
     }
@@ -217,63 +225,67 @@ fn run_full_index(
         let next_idx = AtomicUsize::new(0);
         std::thread::scope(|s| {
             for _ in 0..4 {
-                s.spawn(|| loop {
-                    let i = next_idx.fetch_add(1, Ordering::Relaxed);
-                    let Some(c) = cands.get(i) else { break };
-                    let path = Storage::path_from_bytes(&c.path_bytes);
-                    let ext = c.extension.as_deref().unwrap_or("").to_ascii_lowercase();
-                    let sha = if is_supported_extension(c.extension.as_deref()) {
-                        findora_embeddings::chunker::sha256_file_hex(&path).ok()
-                    } else {
-                        None
-                    };
-                    let cached = if let Some(ref sh) = sha {
-                        storage
-                            .lock()
-                            .ok()
-                            .and_then(|db| db.lookup_extraction_cache(sh, EXTRACTOR_VERSION, &ext).ok().flatten())
-                    } else {
-                        None
-                    };
-                    let item = if let Some(hit) = cached {
-                        ExtractionBatchItem {
-                            entry_id: c.entry_id,
-                            root_id: c.root_id,
-                            status: hit.status,
-                            extracted_text: hit.extracted_text,
-                            source_size: c.size_bytes,
-                            source_modified_ts: c.modified_ts,
-                            error_message: hit.error_message,
-                            extractor_version: EXTRACTOR_VERSION,
-                            content_sha256: sha,
-                            extension: ext,
-                            cache_hit: true,
+                s.spawn(|| {
+                    loop {
+                        let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                        let Some(c) = cands.get(i) else { break };
+                        let path = Storage::path_from_bytes(&c.path_bytes);
+                        let ext = c.extension.as_deref().unwrap_or("").to_ascii_lowercase();
+                        let sha = if is_supported_extension(c.extension.as_deref()) {
+                            findora_embeddings::chunker::sha256_file_hex(&path).ok()
+                        } else {
+                            None
+                        };
+                        let cached = if let Some(ref sh) = sha {
+                            storage.lock().ok().and_then(|db| {
+                                db.lookup_extraction_cache(sh, EXTRACTOR_VERSION, &ext)
+                                    .ok()
+                                    .flatten()
+                            })
+                        } else {
+                            None
+                        };
+                        let item = if let Some(hit) = cached {
+                            ExtractionBatchItem {
+                                entry_id: c.entry_id,
+                                root_id: c.root_id,
+                                status: hit.status,
+                                extracted_text: hit.extracted_text,
+                                source_size: c.size_bytes,
+                                source_modified_ts: c.modified_ts,
+                                error_message: hit.error_message,
+                                extractor_version: EXTRACTOR_VERSION,
+                                content_sha256: sha,
+                                extension: ext,
+                                cache_hit: true,
+                            }
+                        } else {
+                            let out = extract_file_text(&path, c.extension.as_deref(), &config);
+                            ExtractionBatchItem {
+                                entry_id: c.entry_id,
+                                root_id: c.root_id,
+                                status: out.status,
+                                extracted_text: out.text,
+                                source_size: c.size_bytes,
+                                source_modified_ts: c.modified_ts,
+                                error_message: out.error,
+                                extractor_version: EXTRACTOR_VERSION,
+                                content_sha256: sha,
+                                extension: ext,
+                                cache_hit: false,
+                            }
+                        };
+                        if let Ok(mut g) = prepared.lock() {
+                            g.push(item);
                         }
-                    } else {
-                        let out = extract_file_text(&path, c.extension.as_deref(), &config);
-                        ExtractionBatchItem {
-                            entry_id: c.entry_id,
-                            root_id: c.root_id,
-                            status: out.status,
-                            extracted_text: out.text,
-                            source_size: c.size_bytes,
-                            source_modified_ts: c.modified_ts,
-                            error_message: out.error,
-                            extractor_version: EXTRACTOR_VERSION,
-                            content_sha256: sha,
-                            extension: ext,
-                            cache_hit: false,
-                        }
-                    };
-                    if let Ok(mut g) = prepared.lock() {
-                        g.push(item);
                     }
                 });
             }
         });
         let batch = prepared.into_inner().unwrap();
         let mut db = storage.lock().expect("lock");
-        db.store_extraction_results_batch(&batch).expect("store ext");
+        db.store_extraction_results_batch(&batch)
+            .expect("store ext");
     }
     let extract_s = t_ext.elapsed().as_secs_f64();
 
@@ -295,30 +307,33 @@ fn run_full_index(
         let next_idx = AtomicUsize::new(0);
         std::thread::scope(|s| {
             for _ in 0..4 {
-                s.spawn(|| loop {
-                    let i = next_idx.fetch_add(1, Ordering::Relaxed);
-                    let Some(c) = cands.get(i) else { break };
-                    let path = Storage::path_from_bytes(&c.path_bytes);
-                    let out = parse_file_structure(&path, c.extension.as_deref());
-                    if let Ok(mut g) = prepared.lock() {
-                        g.push(ParseBatchItem {
-                            entry_id: c.entry_id,
-                            root_id: c.root_id,
-                            parser_version: PARSER_VERSION,
-                            source_hash: c.source_hash.clone(),
-                            status: out.status.to_string(),
-                            error_message: out.error,
-                            symbols: out.symbols,
-                            relationships: out.relationships,
-                            sections: out.sections,
-                        });
+                s.spawn(|| {
+                    loop {
+                        let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                        let Some(c) = cands.get(i) else { break };
+                        let path = Storage::path_from_bytes(&c.path_bytes);
+                        let out = parse_file_structure(&path, c.extension.as_deref());
+                        if let Ok(mut g) = prepared.lock() {
+                            g.push(ParseBatchItem {
+                                entry_id: c.entry_id,
+                                root_id: c.root_id,
+                                parser_version: PARSER_VERSION,
+                                source_hash: c.source_hash.clone(),
+                                status: out.status.to_string(),
+                                error_message: out.error,
+                                symbols: out.symbols,
+                                relationships: out.relationships,
+                                sections: out.sections,
+                            });
+                        }
                     }
                 });
             }
         });
         let batch = prepared.into_inner().unwrap();
         let mut db = storage.lock().expect("lock");
-        db.replace_entry_structures_batch(&batch).expect("store parse");
+        db.replace_entry_structures_batch(&batch)
+            .expect("store parse");
     }
     let parse_s = t_parse.elapsed().as_secs_f64();
 
@@ -374,16 +389,22 @@ fn main() {
         let canon = fs::canonicalize(&ds).expect("canon");
         let root_id = {
             let mut db = storage.lock().expect("lock");
-            db.add_root(&canon.to_string_lossy(), canon.as_os_str().as_bytes(), "stress")
-                .expect("add root")
-                .id
+            db.add_root(
+                &canon.to_string_lossy(),
+                canon.as_os_str().as_bytes(),
+                "stress",
+            )
+            .expect("add root")
+            .id
         };
 
         // 1. Cold indexing + concurrent search
         let cold = run_full_index(&storage, root_id, &canon, true, &db_path);
         let (rss_kb, pss_kb) = read_proc_mem_kb();
         let db_bytes = fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
-        let wal_bytes = fs::metadata(format!("{}-wal", db_path.display())).map(|m| m.len()).unwrap_or(0);
+        let wal_bytes = fs::metadata(format!("{}-wal", db_path.display()))
+            .map(|m| m.len())
+            .unwrap_or(0);
 
         let mut lats = cold.latencies;
         lats.sort_by(|a, b| a.partial_cmp(b).unwrap());
@@ -426,7 +447,9 @@ fn main() {
                 let mut modified = 0usize;
                 let mut stack = vec![canon.clone()];
                 while let Some(d) = stack.pop() {
-                    if modified >= target_mod { break; }
+                    if modified >= target_mod {
+                        break;
+                    }
                     if let Ok(rd) = fs::read_dir(&d) {
                         for e in rd.flatten() {
                             let p = e.path();
@@ -436,7 +459,10 @@ fn main() {
                                 && let Ok(meta) = fs::symlink_metadata(&p)
                                 && meta.permissions().mode() & 0o200 != 0
                             {
-                                let _ = fs::write(&p, format!("Modified at pct={pct} idx={modified}\n"));
+                                let _ = fs::write(
+                                    &p,
+                                    format!("Modified at pct={pct} idx={modified}\n"),
+                                );
                                 modified += 1;
                             }
                         }
@@ -481,8 +507,16 @@ fn main() {
             }
             std::thread::sleep(Duration::from_millis(600));
             pool.stop_all();
-            let clean = storage.lock().unwrap().verify_consistency().unwrap().is_clean();
-            println!("  WATCHER_BURST 1500 ops in {:.2}s: db_consistent={clean}", tb.elapsed().as_secs_f64());
+            let clean = storage
+                .lock()
+                .unwrap()
+                .verify_consistency()
+                .unwrap()
+                .is_clean();
+            println!(
+                "  WATCHER_BURST 1500 ops in {:.2}s: db_consistent={clean}",
+                tb.elapsed().as_secs_f64()
+            );
         }
 
         drop(storage);
