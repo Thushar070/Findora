@@ -28,12 +28,10 @@ if [[ ! -x "$BIN_PATH" ]]; then
   exit 1
 fi
 
-echo "[3/6] Verifying production binary does not embed localhost devUrl..."
-if command -v strings >/dev/null 2>&1; then
-  if strings "$BIN_PATH" | grep -q "http://localhost:1420"; then
-    echo "error: release binary still references http://localhost:1420!" >&2
-    exit 1
-  fi
+echo "[3/6] Verifying production binary embeds custom-protocol (tauri://localhost)..."
+if ! grep -Fqa "tauri://localhost" "$BIN_PATH"; then
+  echo "error: release binary missing custom-protocol marker (tauri://localhost)!" >&2
+  exit 1
 fi
 
 echo "[4/6] Validating .desktop entry..."

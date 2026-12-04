@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-VERSION="${FINDORA_VERSION:-0.1.1}"
+VERSION="${FINDORA_VERSION:-0.1.3}"
 ARCH="${FINDORA_ARCH:-amd64}"
 DEB_PATH="$ROOT_DIR/target/release/bundle/deb/findora_${VERSION}_${ARCH}.deb"
 
@@ -40,11 +40,9 @@ fi
 
 echo "[smoke 2/5] Validating desktop entry & production binary..."
 desktop-file-validate "$DESKTOP"
-if command -v strings >/dev/null 2>&1; then
-  if strings "$BIN" | grep -q "http://localhost:1420"; then
-    echo "error: packaged binary references http://localhost:1420!" >&2
-    exit 1
-  fi
+if ! grep -Fqa "tauri://localhost" "$BIN"; then
+  echo "error: packaged binary missing custom-protocol marker (tauri://localhost)!" >&2
+  exit 1
 fi
 
 echo "[smoke 3/5] Launching packaged binary offline in isolated XDG dirs..."
