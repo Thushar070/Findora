@@ -37,7 +37,7 @@ const CHAPTERS: GuideChapter[] = [
       {
         heading: "Adding folders",
         body: [
-          "Open Folders in the top bar (or press Ctrl+Shift+F), then click Add Folder... to pick any directory on your computer, or paste a folder path directly.",
+          "Open Folders in the sidebar (or press Ctrl+Shift+F), then click Add Folder… to pick any directory on your computer, or paste a folder path directly.",
           "You can add multiple folders (for example, ~/Projects and ~/Documents). Findora prevents adding duplicate or overlapping parent/child folders.",
         ],
       },
@@ -46,7 +46,7 @@ const CHAPTERS: GuideChapter[] = [
         body: [
           "Pause stops background monitoring and indexing for a folder until you click Resume.",
           "Reconcile rescans a folder to synchronize any changes that happened while Findora was closed or paused.",
-          "Remove deletes the folder from Findora's index only — your actual files on disk remain completely untouched.",
+          "Remove asks for confirmation and deletes the folder from Findora's index only — your actual files on disk remain completely untouched.",
         ],
       },
     ],
@@ -68,8 +68,8 @@ const CHAPTERS: GuideChapter[] = [
       {
         heading: "Filters and result actions",
         body: [
-          "Use the filter bar below the search box to narrow by Search Mode, Folder Root, Type (Files or Folders), or Extension (e.g. pdf, rs, py).",
-          "Press ArrowUp/ArrowDown to select a result, Enter to open it, Ctrl+K (or Actions) for all actions: Open, Reveal in File Manager (Dolphin), Open Containing Folder, Open Terminal Here, Copy Absolute Path, or Copy Relative Path.",
+          "Use the filter bar below the search box to narrow by Search Mode, Folder Root, Type (Files or Folders), Sort Order, or Extension (e.g. pdf, rs, py).",
+          "Press ArrowUp/ArrowDown to select a result, Enter to open it, Ctrl+K (or the Actions menu) for all actions: Open, Reveal in Dolphin, Open Containing Folder, Open Terminal Here, Copy Full Path, or Copy Relative Path.",
         ],
       },
     ],
@@ -89,7 +89,7 @@ const CHAPTERS: GuideChapter[] = [
         heading: "Model compatibility contract",
         body: [
           "Findora loads local Sentence-Transformer / BGE / E5 models exported to ONNX. A model directory must contain 5 files: model.onnx, tokenizer.json, config.json (with hidden_size between 64 and 4096), special_tokens_map.json, and tokenizer_config.json.",
-          "When you validate or switch a model in Settings -> Local AI, Findora verifies files, checks optional SHA-256 checksums, runs a test sentence inference, and verifies output dimensions.",
+          "When you validate or switch a model in Models (or Settings -> Local AI), Findora verifies files, checks optional SHA-256 checksums, runs a test sentence inference, and verifies output dimensions.",
         ],
       },
       {
@@ -124,16 +124,18 @@ const CHAPTERS: GuideChapter[] = [
   {
     id: "troubleshooting",
     title: "6. Settings & Troubleshooting",
-    summary: "Solutions for common issues on KDE Plasma 6 Wayland.",
+    summary: "Shortcuts, Wayland portal registration, and diagnostics.",
     sections: [
       {
-        heading: "Common fixes",
+        heading: "Wayland global shortcut (Ctrl+Shift+Space)",
         body: [
-          "Model not loading: Open Settings -> Local AI, verify the folder contains all 5 required ONNX/tokenizer files, or clear the Expected SHA-256 field if using a custom ONNX export.",
-          "Semantic search says unavailable: Either load a local model in Settings -> Local AI or switch the search mode dropdown to Keyword.",
-          "Global shortcut (Ctrl+Shift+Space) not responding: Open Settings -> General -> Retry Portal Registration, or bind `findora-desktop --activate` in KDE System Settings -> Shortcuts.",
-          "Empty search results: Check Settings -> Indexed Folders to ensure your folder is added and completed scanning, and check Settings -> Exclusions to ensure your rule isn't hiding the file.",
-          "Permission errors: Findora skips unreadable files/directories safely without crashing; check folder read permissions in your file manager.",
+          "On KDE Plasma 6 Wayland, Findora registers its global shortcut through the XDG Desktop Portal. If the shortcut stops responding after a session change, click Retry Portal Registration in Settings -> General.",
+        ],
+      },
+      {
+        heading: "Privacy-safe diagnostics",
+        body: [
+          "If something seems wrong, open Settings -> Privacy & Diagnostics and click Export Redacted Diagnostics. All home paths and usernames are automatically masked before export.",
         ],
       },
     ],
@@ -141,14 +143,12 @@ const CHAPTERS: GuideChapter[] = [
 ];
 
 export function UserGuide({ onClose }: { onClose: () => void }) {
-  const [activeId, setActiveId] = useState(CHAPTERS[0].id);
-  const [guideFilter, setGuideFilter] = useState("");
+  const [activeId, setActiveId] = useState("what");
+  const [filter, setFilter] = useState("");
 
-  const filteredChapters = useMemo(() => {
-    const q = guideFilter.trim().toLowerCase();
-    if (!q) {
-      return CHAPTERS;
-    }
+  const visibleChapters = useMemo(() => {
+    const q = filter.trim().toLowerCase();
+    if (!q) return CHAPTERS;
     return CHAPTERS.filter(
       (c) =>
         c.title.toLowerCase().includes(q) ||
@@ -156,61 +156,70 @@ export function UserGuide({ onClose }: { onClose: () => void }) {
         c.sections.some(
           (s) =>
             s.heading.toLowerCase().includes(q) ||
-            s.body.some((p) => p.toLowerCase().includes(q))
+            s.body.some((b) => b.toLowerCase().includes(q))
         )
     );
-  }, [guideFilter]);
+  }, [filter]);
 
-  const activeChapter =
-    filteredChapters.find((c) => c.id === activeId) ??
-    filteredChapters[0] ??
-    CHAPTERS[0];
+  const current =
+    visibleChapters.find((c) => c.id === activeId) ?? visibleChapters[0];
 
   return (
-    <div className="split-layout">
-      <nav className="side-nav" aria-label="User Guide Chapters">
+    <div className="two-col-layout">
+      <div className="subnav-col">
         <input
-          type="text"
-          className="filter-input"
-          style={{ width: "100%", marginBottom: "0.4rem" }}
+          className="field-input"
+          value={filter}
+          onChange={(e) => setFilter(e.target.value)}
           placeholder="Filter guide..."
           aria-label="Filter user guide"
-          value={guideFilter}
-          onChange={(e) => setGuideFilter(e.target.value)}
+          style={{ marginBottom: "8px" }}
         />
-        {filteredChapters.map((chap) => (
+        {visibleChapters.map((ch) => (
           <button
-            key={chap.id}
+            key={ch.id}
             type="button"
-            className="side-tab"
-            aria-selected={activeChapter.id === chap.id}
-            onClick={() => setActiveId(chap.id)}
+            className={`subnav-btn${current?.id === ch.id ? " active" : ""}`}
+            onClick={() => setActiveId(ch.id)}
           >
-            {chap.title}
+            {ch.title}
           </button>
         ))}
-        <button
-          type="button"
-          className="btn"
-          style={{ marginTop: "auto" }}
-          onClick={onClose}
-        >
-          Back to Search
-        </button>
-      </nav>
-
-      <div className="panel-content">
-        <div className="notice notice-strong">
-          <strong>{activeChapter.title}</strong> — {activeChapter.summary}
+        <div style={{ marginTop: "auto", paddingTop: "12px" }}>
+          <button
+            type="button"
+            className="btn"
+            style={{ width: "100%" }}
+            onClick={onClose}
+          >
+            Back to Search
+          </button>
         </div>
-        {activeChapter.sections.map((sec) => (
-          <section key={sec.heading} className="notice">
-            <h3>{sec.heading}</h3>
-            {sec.body.map((para, idx) => (
-              <p key={idx}>{para}</p>
+      </div>
+
+      <div className="subview-content">
+        {current ? (
+          <>
+            <div className="page-header">
+              <div>
+                <h1 className="page-title">{current.title}</h1>
+                <p className="page-subtitle">{current.summary}</p>
+              </div>
+            </div>
+            {current.sections.map((sec) => (
+              <section key={sec.heading} className="panel" style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
+                <h2 style={{ margin: 0, fontSize: "15px" }}>{sec.heading}</h2>
+                {sec.body.map((p, idx) => (
+                  <p key={idx} style={{ margin: 0, fontSize: "13.5px", color: "var(--text-secondary)", lineHeight: 1.55 }}>
+                    {p}
+                  </p>
+                ))}
+              </section>
             ))}
-          </section>
-        ))}
+          </>
+        ) : (
+          <div className="panel">No help chapters matched “{filter}”.</div>
+        )}
       </div>
     </div>
   );

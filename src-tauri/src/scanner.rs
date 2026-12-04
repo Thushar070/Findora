@@ -1,12 +1,14 @@
 use findora_common::{ExclusionConfig, ExtractionConfig, RootStatus, ScanProgressEvent};
-use findora_extract::extract_file_text;
+use findora_embeddings::chunker::sha256_file_hex;
+use findora_extract::{EXTRACTOR_VERSION, extract_file_text, is_supported_extension};
 use findora_filesystem::{ExclusionMatcher, discover_root};
 use findora_parse::{PARSER_VERSION, parse_file_structure};
-use findora_storage::Storage;
+use findora_storage::{ExtractionBatchItem, ParseBatchItem, Storage};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 
 /// Coordinates background directory discovery jobs without blocking the UI thread.
@@ -64,6 +66,7 @@ pub fn spawn_root_scan(
     app: AppHandle,
     coordinator: Arc<ScanCoordinator>,
     storage: Arc<Mutex<Storage>>,
+    index_generation: Arc<AtomicU64>,
     root_id: i64,
     exclusions: ExclusionConfig,
 ) -> Result<(), String> {
@@ -88,6 +91,7 @@ pub fn spawn_root_scan(
         let result =
             run_blocking_scan(&app, &storage, root_id, &root_path, &exclusions, &stop_flag);
         coordinator.unregister(root_id);
+        index_generation.fetch_add(1, Ordering::Relaxed);
 
         if let Err(err) = result {
             eprintln!("[findora] scan error for root {root_id}: {err}");
@@ -138,6 +142,7 @@ fn run_blocking_scan(
     let matcher = ExclusionMatcher::from_config(exclusions);
     let mut files_so_far: i64 = 0;
     let mut dirs_so_far: i64 = 0;
+    let mut last_emit = Instant::now();
 
     let summary_res = discover_root(root_path, &matcher, stop_flag, |batch| {
         for entry in batch {
@@ -155,17 +160,20 @@ fn run_blocking_scan(
             db.upsert_entries_batch(root_id, handle.scan_gen, batch)?
         };
 
-        emit_progress(
-            app,
-            ScanProgressEvent {
-                root_id,
-                status: RootStatus::Scanning,
-                files_discovered: files_so_far,
-                dirs_discovered: dirs_so_far,
-                errors_count: 0,
-                message: None,
-            },
-        );
+        if last_emit.elapsed() >= Duration::from_millis(150) {
+            emit_progress(
+                app,
+                ScanProgressEvent {
+                    root_id,
+                    status: RootStatus::Scanning,
+                    files_discovered: files_so_far,
+                    dirs_discovered: dirs_so_far,
+                    errors_count: 0,
+                    message: None,
+                },
+            );
+            last_emit = Instant::now();
+        }
 
         Ok(keep_going)
     });
@@ -226,6 +234,9 @@ fn run_blocking_scan(
     if final_status == RootStatus::Completed {
         extract_pending_contents(storage, root_id, stop_flag);
         parse_pending_structures(storage, root_id, stop_flag);
+        if let Ok(mut db) = storage.lock() {
+            let _ = db.prune_caches(50_000, 100_000);
+        }
     }
 
     emit_progress(
@@ -243,8 +254,45 @@ fn run_blocking_scan(
     Ok(())
 }
 
+/// Spawns a tracked, cancellation-aware background reconciliation for `root_id`,
+/// preventing duplicate concurrent scan/reconcile jobs on the same root.
+pub fn spawn_root_reconcile(
+    coordinator: Arc<ScanCoordinator>,
+    ctx: findora_sync::SyncContext,
+    index_generation: Arc<AtomicU64>,
+    root_id: i64,
+    root_path: PathBuf,
+) -> Result<(), String> {
+    let stop_flag = coordinator.register(root_id)?;
+    let coord_for_thread = Arc::clone(&coordinator);
+    std::thread::Builder::new()
+        .name(format!("findora-reconcile-{root_id}"))
+        .spawn(move || {
+            let res = findora_sync::reconcile_root(&ctx, root_id, &root_path, &stop_flag);
+            coord_for_thread.unregister(root_id);
+            index_generation.fetch_add(1, Ordering::Relaxed);
+            if let Err(err) = res {
+                eprintln!("[findora] reconcile failed for root {root_id}: {err}");
+            }
+        })
+        .map_err(|e| {
+            coordinator.unregister(root_id);
+            format!("failed to spawn reconcile thread: {e}")
+        })?;
+    Ok(())
+}
+
+fn worker_pool_size() -> usize {
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2);
+    (cpus / 2).clamp(2, 4)
+}
+
 fn extract_pending_contents(storage: &Arc<Mutex<Storage>>, root_id: i64, stop_flag: &AtomicBool) {
     let config = ExtractionConfig::default();
+    let workers = worker_pool_size();
+    let mut after_id: i64 = 0;
 
     loop {
         if stop_flag.load(Ordering::Relaxed) {
@@ -255,7 +303,7 @@ fn extract_pending_contents(storage: &Arc<Mutex<Storage>>, root_id: i64, stop_fl
             let Ok(db) = storage.lock() else {
                 break;
             };
-            match db.entries_needing_extraction(root_id, 64) {
+            match db.entries_needing_extraction_after(root_id, EXTRACTOR_VERSION, after_id, 64) {
                 Ok(c) => c,
                 Err(err) => {
                     eprintln!("[findora] failed querying extraction candidates: {err}");
@@ -264,36 +312,112 @@ fn extract_pending_contents(storage: &Arc<Mutex<Storage>>, root_id: i64, stop_fl
             }
         };
 
-        if candidates.is_empty() {
+        if let Some(last) = candidates.last() {
+            after_id = last.entry_id;
+        } else {
             break;
         }
 
-        for cand in candidates {
-            if stop_flag.load(Ordering::Relaxed) {
-                break;
-            }
-            let path = Storage::path_from_bytes(&cand.path_bytes);
-            let outcome = extract_file_text(&path, cand.extension.as_deref(), &config);
+        // Compute content SHA-256 and check persistent extraction_cache in parallel-friendly batches.
+        let prepared = Mutex::new(Vec::<ExtractionBatchItem>::with_capacity(candidates.len()));
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
 
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                s.spawn(|| {
+                    loop {
+                        if stop_flag.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                        let Some(cand) = candidates.get(idx) else {
+                            break;
+                        };
+                        let ext_norm = cand
+                            .extension
+                            .as_deref()
+                            .unwrap_or("")
+                            .trim()
+                            .trim_start_matches('.')
+                            .to_ascii_lowercase();
+                        let path = Storage::path_from_bytes(&cand.path_bytes);
+
+                        let content_sha = if is_supported_extension(cand.extension.as_deref())
+                            && cand.size_bytes >= 0
+                            && (cand.size_bytes as u64) <= config.max_file_bytes
+                        {
+                            sha256_file_hex(&path).ok()
+                        } else {
+                            None
+                        };
+
+                        let cached = if let Some(ref sha) = content_sha
+                            && let Ok(db) = storage.lock()
+                        {
+                            db.lookup_extraction_cache(sha, EXTRACTOR_VERSION, &ext_norm)
+                                .ok()
+                                .flatten()
+                        } else {
+                            None
+                        };
+
+                        let item = if let Some(hit) = cached {
+                            ExtractionBatchItem {
+                                entry_id: cand.entry_id,
+                                root_id: cand.root_id,
+                                status: hit.status,
+                                extracted_text: hit.extracted_text,
+                                source_size: cand.size_bytes,
+                                source_modified_ts: cand.modified_ts,
+                                error_message: hit.error_message,
+                                extractor_version: EXTRACTOR_VERSION,
+                                content_sha256: content_sha,
+                                extension: ext_norm,
+                                cache_hit: true,
+                            }
+                        } else {
+                            let outcome =
+                                extract_file_text(&path, cand.extension.as_deref(), &config);
+                            ExtractionBatchItem {
+                                entry_id: cand.entry_id,
+                                root_id: cand.root_id,
+                                status: outcome.status,
+                                extracted_text: outcome.text,
+                                source_size: cand.size_bytes,
+                                source_modified_ts: cand.modified_ts,
+                                error_message: outcome.error,
+                                extractor_version: EXTRACTOR_VERSION,
+                                content_sha256: content_sha,
+                                extension: ext_norm,
+                                cache_hit: false,
+                            }
+                        };
+
+                        if let Ok(mut out) = prepared.lock() {
+                            out.push(item);
+                        }
+                    }
+                });
+            }
+        });
+
+        let batch = prepared.into_inner().unwrap_or_default();
+        if !batch.is_empty() {
             let Ok(mut db) = storage.lock() else {
                 return;
             };
-            if let Err(err) = db.store_extraction_result(
-                cand.entry_id,
-                cand.root_id,
-                outcome.status,
-                outcome.text.as_deref(),
-                cand.size_bytes,
-                cand.modified_ts,
-                outcome.error.as_deref(),
-            ) {
-                eprintln!("[findora] failed storing extraction result: {err}");
+            if let Err(err) = db.store_extraction_results_batch(&batch) {
+                eprintln!("[findora] failed storing extraction batch: {err}");
+                break;
             }
         }
     }
 }
 
 fn parse_pending_structures(storage: &Arc<Mutex<Storage>>, root_id: i64, stop_flag: &AtomicBool) {
+    let workers = worker_pool_size();
+    let mut after_id: i64 = 0;
+
     loop {
         if stop_flag.load(Ordering::Relaxed) {
             break;
@@ -303,7 +427,7 @@ fn parse_pending_structures(storage: &Arc<Mutex<Storage>>, root_id: i64, stop_fl
             let Ok(db) = storage.lock() else {
                 break;
             };
-            match db.entries_needing_parsing(Some(root_id), PARSER_VERSION, 64) {
+            match db.entries_needing_parsing_after(Some(root_id), PARSER_VERSION, after_id, 64) {
                 Ok(c) => c,
                 Err(err) => {
                     eprintln!("[findora] failed querying parse candidates: {err}");
@@ -312,32 +436,54 @@ fn parse_pending_structures(storage: &Arc<Mutex<Storage>>, root_id: i64, stop_fl
             }
         };
 
-        if candidates.is_empty() {
+        if let Some(last) = candidates.last() {
+            after_id = last.entry_id;
+        } else {
             break;
         }
 
-        for cand in candidates {
-            if stop_flag.load(Ordering::Relaxed) {
-                break;
-            }
-            let path = Storage::path_from_bytes(&cand.path_bytes);
-            let outcome = parse_file_structure(&path, cand.extension.as_deref());
+        let prepared = Mutex::new(Vec::<ParseBatchItem>::with_capacity(candidates.len()));
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
 
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                s.spawn(|| {
+                    loop {
+                        if stop_flag.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                        let Some(cand) = candidates.get(idx) else {
+                            break;
+                        };
+                        let path = Storage::path_from_bytes(&cand.path_bytes);
+                        let outcome = parse_file_structure(&path, cand.extension.as_deref());
+                        if let Ok(mut out) = prepared.lock() {
+                            out.push(ParseBatchItem {
+                                entry_id: cand.entry_id,
+                                root_id: cand.root_id,
+                                parser_version: PARSER_VERSION,
+                                source_hash: cand.source_hash.clone(),
+                                status: outcome.status.to_string(),
+                                error_message: outcome.error,
+                                symbols: outcome.symbols,
+                                relationships: outcome.relationships,
+                                sections: outcome.sections,
+                            });
+                        }
+                    }
+                });
+            }
+        });
+
+        let batch = prepared.into_inner().unwrap_or_default();
+        if !batch.is_empty() {
             let Ok(mut db) = storage.lock() else {
                 return;
             };
-            if let Err(err) = db.replace_entry_structure(
-                cand.entry_id,
-                cand.root_id,
-                PARSER_VERSION,
-                &cand.source_hash,
-                outcome.status,
-                outcome.error.as_deref(),
-                &outcome.symbols,
-                &outcome.relationships,
-                &outcome.sections,
-            ) {
-                eprintln!("[findora] failed storing structured parse result: {err}");
+            if let Err(err) = db.replace_entry_structures_batch(&batch) {
+                eprintln!("[findora] failed storing parse batch: {err}");
+                break;
             }
         }
     }

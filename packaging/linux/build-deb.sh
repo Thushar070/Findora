@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-VERSION="${FINDORA_VERSION:-0.1.1}"
+VERSION="${FINDORA_VERSION:-0.1.3}"
 ARCH="${FINDORA_ARCH:-amd64}"
 PKG_NAME="findora"
 STAGE_DIR="$ROOT_DIR/target/release/bundle/deb/${PKG_NAME}_${VERSION}_${ARCH}"

@@ -5,9 +5,27 @@ use findora_embeddings::LocalEmbeddingEngine;
 use findora_embeddings::chunker::{chunk_document, is_code_extension};
 use findora_storage::{ChunkVectorInput, Storage};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
+
+fn embedding_cache_key(status: &ModelStatus, settings: &LauncherSettings) -> String {
+    let sha = status.sha256.as_deref().unwrap_or(&status.model_version);
+    let profile = effective_model_profile(settings);
+    let prefix = profile.query_prefix.as_deref().unwrap_or("");
+    format!(
+        "{}|{}|{}|{}:{}:{}|norm={}|prefix={}",
+        status.model_id,
+        sha,
+        status.dimensions,
+        settings.chunk_config.chunk_chars,
+        settings.chunk_config.overlap_chars,
+        settings.chunk_config.min_chunk_chars,
+        profile.normalize,
+        prefix
+    )
+}
 
 /// Resolves the effective [`ModelProfile`] taking legacy `model_dir`/`expected_model_sha256` into account.
 #[must_use]
@@ -42,6 +60,26 @@ pub struct ModelRuntime {
 }
 
 impl ModelRuntime {
+    /// Returns an unconfigured keyword-only runtime without loading ONNX or touching disk.
+    #[must_use]
+    pub fn unconfigured() -> Self {
+        Self {
+            engine: None,
+            status: ModelStatus {
+                installed: false,
+                loaded: false,
+                model_id: findora_common::DEFAULT_MODEL_ID.to_string(),
+                model_version: findora_common::DEFAULT_MODEL_VERSION.to_string(),
+                dimensions: findora_common::DEFAULT_MODEL_DIMS,
+                model_dir: String::new(),
+                verified: false,
+                sha256: None,
+                license: "None (Keyword-only)".to_string(),
+                error: None,
+            },
+        }
+    }
+
     /// Initializes model status from `dir` and `profile` without crashing if model files are absent.
     #[must_use]
     pub fn from_profile(dir: &Path, profile: &ModelProfile) -> Self {
@@ -166,6 +204,7 @@ pub fn spawn_embedding_job(
     coordinator: Arc<EmbeddingCoordinator>,
     storage: Arc<Mutex<Storage>>,
     model: Arc<Mutex<ModelRuntime>>,
+    index_generation: Arc<AtomicU64>,
     settings: LauncherSettings,
     root_id: Option<i64>,
 ) -> Result<(), String> {
@@ -189,6 +228,7 @@ pub fn spawn_embedding_job(
             &coordinator,
             &storage,
             &model,
+            &index_generation,
             &settings,
             root_id,
             &stop_flag,
@@ -211,19 +251,22 @@ pub fn spawn_embedding_job(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_embedding_loop(
     app: &AppHandle,
     coordinator: &EmbeddingCoordinator,
     storage: &Arc<Mutex<Storage>>,
     model: &Arc<Mutex<ModelRuntime>>,
+    index_generation: &Arc<AtomicU64>,
     settings: &LauncherSettings,
     root_id: Option<i64>,
     stop_flag: &AtomicBool,
 ) -> Result<(), String> {
-    let batch_limit = settings.embedding_batch_size.clamp(1, 64);
+    let batch_limit = settings.embedding_batch_size.clamp(1, 32);
     let mut files_processed = 0i64;
     let mut chunks_embedded = 0i64;
     let mut errors_count = 0i64;
+    let mut last_emit = Instant::now();
 
     emit_emb_progress(
         app,
@@ -256,13 +299,15 @@ fn run_embedding_loop(
             return Ok(());
         }
 
-        let (active_model_id, active_dims) = {
+        let model_st = {
             let rt = model
                 .lock()
                 .map_err(|_| "model lock poisoned".to_string())?;
-            let st = rt.status();
-            (st.model_id, st.dimensions)
+            rt.status()
         };
+        let active_model_id = model_st.model_id.clone();
+        let active_dims = model_st.dimensions;
+        let cache_key = embedding_cache_key(&model_st, settings);
 
         let candidates = {
             let db = storage
@@ -302,13 +347,34 @@ fn run_embedding_loop(
             let mut chunk_inputs: Vec<ChunkVectorInput> = Vec::with_capacity(chunks.len());
             let mut failed_entry = false;
 
-            // Embed in bounded mini-batches without holding the SQLite lock.
-            for slice in chunks.chunks(batch_limit) {
+            // Check persistent embedding_cache first so unchanged chunks skip ONNX inference.
+            let text_hashes: Vec<&str> = chunks.iter().map(|c| c.text_hash.as_str()).collect();
+            let cached_vecs = {
+                let db = storage
+                    .lock()
+                    .map_err(|_| "storage lock poisoned".to_string())?;
+                db.lookup_embedding_cache_batch(&text_hashes, &cache_key, active_dims)
+                    .unwrap_or_default()
+            };
+
+            let mut missing_indices = Vec::new();
+            let mut resolved_vecs: Vec<Option<Vec<f32>>> = vec![None; chunks.len()];
+            for (idx, c) in chunks.iter().enumerate() {
+                if let Some(vec) = cached_vecs.get(&c.text_hash) {
+                    resolved_vecs[idx] = Some(vec.clone());
+                } else {
+                    missing_indices.push(idx);
+                }
+            }
+
+            // Embed only cache-missing chunks in bounded mini-batches without holding SQLite lock.
+            let mut newly_computed: Vec<(String, Vec<f32>)> = Vec::with_capacity(missing_indices.len());
+            for slice in missing_indices.chunks(batch_limit) {
                 if stop_flag.load(Ordering::Relaxed) {
                     failed_entry = true;
                     break;
                 }
-                let texts: Vec<&str> = slice.iter().map(|c| c.text.as_str()).collect();
+                let texts: Vec<&str> = slice.iter().map(|&idx| chunks[idx].text.as_str()).collect();
                 let vecs = {
                     let mut rt = model
                         .lock()
@@ -318,15 +384,9 @@ fn run_embedding_loop(
 
                 match vecs {
                     Ok(embeddings) => {
-                        for (c, emb) in slice.iter().zip(embeddings) {
-                            chunk_inputs.push(ChunkVectorInput {
-                                chunk_index: c.chunk_index,
-                                start_char: c.start_char,
-                                end_char: c.end_char,
-                                text_hash: c.text_hash.clone(),
-                                content_text: c.text.clone(),
-                                embedding: emb,
-                            });
+                        for (&idx, emb) in slice.iter().zip(embeddings) {
+                            newly_computed.push((chunks[idx].text_hash.clone(), emb.clone()));
+                            resolved_vecs[idx] = Some(emb);
                         }
                     }
                     Err(err) => {
@@ -339,12 +399,32 @@ fn run_embedding_loop(
                         break;
                     }
                 }
+                std::thread::sleep(Duration::from_millis(2));
             }
 
             if !failed_entry {
+                for (c, maybe_emb) in chunks.into_iter().zip(resolved_vecs) {
+                    if let Some(emb) = maybe_emb {
+                        chunk_inputs.push(ChunkVectorInput {
+                            chunk_index: c.chunk_index,
+                            start_char: c.start_char,
+                            end_char: c.end_char,
+                            text_hash: c.text_hash,
+                            content_text: c.text,
+                            embedding: emb,
+                        });
+                    }
+                }
                 let mut db = storage
                     .lock()
                     .map_err(|_| "storage lock poisoned".to_string())?;
+                if !newly_computed.is_empty() {
+                    let cache_refs: Vec<(&str, &[f32])> = newly_computed
+                        .iter()
+                        .map(|(h, v)| (h.as_str(), v.as_slice()))
+                        .collect();
+                    let _ = db.store_embedding_cache_batch(&cache_refs, &cache_key, active_dims);
+                }
                 if db
                     .replace_entry_chunks_and_vectors(
                         cand.entry_id,
@@ -357,21 +437,25 @@ fn run_embedding_loop(
                     .map_err(|e| e.to_string())?
                 {
                     chunks_embedded += chunk_inputs.len() as i64;
+                    index_generation.fetch_add(1, Ordering::Relaxed);
                 }
                 files_processed += 1;
             }
         }
 
-        emit_emb_progress(
-            app,
-            EmbeddingProgressEvent {
-                status: "running".to_string(),
-                files_processed,
-                chunks_embedded,
-                errors_count,
-                message: None,
-            },
-        );
+        if last_emit.elapsed() >= Duration::from_millis(200) {
+            emit_emb_progress(
+                app,
+                EmbeddingProgressEvent {
+                    status: "running".to_string(),
+                    files_processed,
+                    chunks_embedded,
+                    errors_count,
+                    message: None,
+                },
+            );
+            last_emit = Instant::now();
+        }
     }
 
     emit_emb_progress(

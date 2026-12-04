@@ -17,6 +17,7 @@ use inotify::{EventMask, Inotify};
 use normalizer::{DebounceQueue, NormalizedOp, RenameCookieTracker, is_ephemeral_temp_name};
 use registry::WatchRegistry;
 use std::collections::HashMap;
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
@@ -160,6 +161,17 @@ pub fn apply_normalized_op(
     op: NormalizedOp,
     stop_flag: &AtomicBool,
 ) -> Result<(), String> {
+    apply_normalized_op_inner(ctx, root_id, canonical_root, op, stop_flag, true)
+}
+
+fn apply_normalized_op_inner(
+    ctx: &SyncContext,
+    root_id: i64,
+    canonical_root: &Path,
+    op: NormalizedOp,
+    stop_flag: &AtomicBool,
+    refresh_counts: bool,
+) -> Result<(), String> {
     if stop_flag.load(Ordering::Relaxed) {
         return Ok(());
     }
@@ -177,8 +189,10 @@ pub fn apply_normalized_op(
                 let _ = db
                     .delete_entry_by_rel_path(root_id, &rel_str)
                     .map_err(|e| e.to_string())?;
-                let _ = db.refresh_root_counts(root_id);
-                let _ = db.record_root_sync(root_id, false);
+                if refresh_counts {
+                    let _ = db.refresh_root_counts(root_id);
+                    let _ = db.record_root_sync(root_id, false);
+                }
             }
         }
         NormalizedOp::DeleteDir(path) => {
@@ -189,8 +203,10 @@ pub fn apply_normalized_op(
                     let _ = db
                         .delete_directory_subtree(root_id, &rel_str)
                         .map_err(|e| e.to_string())?;
-                    let _ = db.refresh_root_counts(root_id);
-                    let _ = db.record_root_sync(root_id, false);
+                    if refresh_counts {
+                        let _ = db.refresh_root_counts(root_id);
+                        let _ = db.record_root_sync(root_id, false);
+                    }
                 }
             }
         }
@@ -208,8 +224,10 @@ pub fn apply_normalized_op(
                 let _ = db
                     .upsert_single_entry(root_id, &entry)
                     .map_err(|e| e.to_string())?;
-                let _ = db.refresh_root_counts(root_id);
-                let _ = db.record_root_sync(root_id, false);
+                if refresh_counts {
+                    let _ = db.refresh_root_counts(root_id);
+                    let _ = db.record_root_sync(root_id, false);
+                }
             }
         }
         NormalizedOp::RenameFile { from, to } => {
@@ -411,8 +429,10 @@ pub fn apply_normalized_op(
                     .map_err(|e| e.to_string())?;
             }
 
-            let _ = db.refresh_root_counts(root_id);
-            let _ = db.record_root_sync(root_id, false);
+            if refresh_counts {
+                let _ = db.refresh_root_counts(root_id);
+                let _ = db.record_root_sync(root_id, false);
+            }
         }
     }
 
@@ -825,20 +845,46 @@ pub fn spawn_root_watcher(
                 metrics
                     .processing_files
                     .store(ready.len(), Ordering::Relaxed);
+                let mut had_incremental_mutation = false;
                 for op in ready {
                     if stop_flag.load(Ordering::Relaxed) {
                         break;
                     }
-                    if let Err(err) =
-                        apply_normalized_op(&ctx, root_id, &canonical_root, op, &stop_flag)
-                    {
+                    let is_full_reconcile = matches!(op, NormalizedOp::FullReconcile(_));
+                    if let Err(err) = apply_normalized_op_inner(
+                        &ctx,
+                        root_id,
+                        &canonical_root,
+                        op,
+                        &stop_flag,
+                        false,
+                    ) {
                         metrics.set_error(Some(err));
+                    } else if !is_full_reconcile {
+                        had_incremental_mutation = true;
                     }
+                }
+                if had_incremental_mutation && let Ok(mut db) = ctx.storage.lock() {
+                    let _ = db.refresh_root_counts(root_id);
+                    let _ = db.record_root_sync(root_id, false);
                 }
                 metrics.processing_files.store(0, Ordering::Relaxed);
             }
 
-            std::thread::sleep(Duration::from_millis(40));
+            // Block on the inotify fd instead of busy-polling every 40ms.
+            // Use a short timeout only while debounce/cookie queues have pending items.
+            let poll_timeout_ms = if queue.is_empty() && cookies.is_empty() {
+                1000
+            } else {
+                50
+            };
+            let mut pfd = libc::pollfd {
+                fd: inotify.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `pfd` points to a valid `pollfd` struct with `nfds = 1` and a valid inotify fd.
+            let _ = unsafe { libc::poll(&mut pfd, 1, poll_timeout_ms) };
         }
 
         metrics.watch_active.store(false, Ordering::Relaxed);

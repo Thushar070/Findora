@@ -567,6 +567,149 @@ pub fn execute_hybrid_search(
     })
 }
 
+/// Stable cache key for repeated search queries, invalidated by `index_generation` or model changes.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct QueryCacheKey {
+    pub normalized_query: String,
+    pub mode: String,
+    pub root_id: Option<i64>,
+    pub extension: Option<String>,
+    pub entry_type: Option<String>,
+    pub limit: usize,
+    pub index_generation: u64,
+    pub model_id: String,
+    pub model_dims: usize,
+}
+
+impl QueryCacheKey {
+    #[must_use]
+    pub fn from_params(
+        query: &str,
+        mode: SearchMode,
+        filters: &SearchFilters,
+        limit: usize,
+        index_generation: u64,
+        model_id: &str,
+        model_dims: usize,
+    ) -> Self {
+        Self {
+            normalized_query: query.trim().to_string(),
+            mode: format!("{mode:?}"),
+            root_id: filters.root_id,
+            extension: filters
+                .extension
+                .as_deref()
+                .map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase())
+                .filter(|s| !s.is_empty()),
+            entry_type: filters.entry_type.map(|t| t.as_str().to_string()),
+            limit,
+            index_generation,
+            model_id: model_id.to_string(),
+            model_dims,
+        }
+    }
+}
+
+/// Bounded LRU cache for search responses and query embeddings.
+pub struct BoundedQueryCache {
+    capacity: usize,
+    order: std::collections::VecDeque<QueryCacheKey>,
+    entries: HashMap<QueryCacheKey, SearchResponse>,
+    vec_order: std::collections::VecDeque<(String, String, usize)>,
+    vec_entries: HashMap<(String, String, usize), Vec<f32>>,
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+}
+
+impl BoundedQueryCache {
+    #[must_use]
+    pub fn new(capacity: usize) -> Self {
+        let cap = capacity.max(8);
+        Self {
+            capacity: cap,
+            order: std::collections::VecDeque::with_capacity(cap),
+            entries: HashMap::with_capacity(cap),
+            vec_order: std::collections::VecDeque::with_capacity(cap),
+            vec_entries: HashMap::with_capacity(cap),
+            hits: 0,
+            misses: 0,
+            evictions: 0,
+        }
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn get(&mut self, key: &QueryCacheKey) -> Option<SearchResponse> {
+        if let Some(resp) = self.entries.get(key).cloned() {
+            self.hits += 1;
+            self.order.retain(|k| k != key);
+            self.order.push_back(key.clone());
+            Some(resp)
+        } else {
+            self.misses += 1;
+            None
+        }
+    }
+
+    pub fn insert(&mut self, key: QueryCacheKey, resp: SearchResponse) {
+        if self.entries.contains_key(&key) {
+            self.order.retain(|k| k != &key);
+        } else if self.entries.len() >= self.capacity
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.entries.remove(&oldest);
+            self.evictions += 1;
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, resp);
+    }
+
+    pub fn get_query_vec(
+        &mut self,
+        query: &str,
+        model_id: &str,
+        dims: usize,
+    ) -> Option<Vec<f32>> {
+        let k = (query.trim().to_string(), model_id.to_string(), dims);
+        if let Some(v) = self.vec_entries.get(&k).cloned() {
+            self.vec_order.retain(|x| x != &k);
+            self.vec_order.push_back(k);
+            Some(v)
+        } else {
+            None
+        }
+    }
+
+    pub fn insert_query_vec(&mut self, query: &str, model_id: &str, dims: usize, vec: Vec<f32>) {
+        let k = (query.trim().to_string(), model_id.to_string(), dims);
+        if self.vec_entries.contains_key(&k) {
+            self.vec_order.retain(|x| x != &k);
+        } else if self.vec_entries.len() >= self.capacity
+            && let Some(oldest) = self.vec_order.pop_front()
+        {
+            self.vec_entries.remove(&oldest);
+        }
+        self.vec_order.push_back(k.clone());
+        self.vec_entries.insert(k, vec);
+    }
+
+    pub fn clear(&mut self) {
+        self.order.clear();
+        self.entries.clear();
+        self.vec_order.clear();
+        self.vec_entries.clear();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -765,5 +908,55 @@ mod tests {
         .expect("fallback");
         assert_eq!(fallback.results.len(), 1);
         assert_eq!(fallback.results[0].name, "login.ts");
+    }
+
+    #[test]
+    fn bounded_query_cache_evicts_lru_and_invalidates_on_index_generation() {
+        let mut cache = BoundedQueryCache::new(8);
+        for i in 0..10 {
+            let key = QueryCacheKey::from_params(
+                &format!("q{i}"),
+                SearchMode::Hybrid,
+                &SearchFilters::default(),
+                25,
+                1,
+                "bge",
+                384,
+            );
+            cache.insert(
+                key,
+                SearchResponse {
+                    results: Vec::new(),
+                    total_hits: i,
+                    query_time_ms: 1.0,
+                },
+            );
+        }
+        assert_eq!(cache.len(), 8);
+        assert_eq!(cache.evictions, 2);
+
+        // Generation 1 hit vs Generation 2 miss (never stale)
+        let k_gen1 = QueryCacheKey::from_params(
+            "q9",
+            SearchMode::Hybrid,
+            &SearchFilters::default(),
+            25,
+            1,
+            "bge",
+            384,
+        );
+        let k_gen2 = QueryCacheKey::from_params(
+            "q9",
+            SearchMode::Hybrid,
+            &SearchFilters::default(),
+            25,
+            2,
+            "bge",
+            384,
+        );
+        assert!(cache.get(&k_gen1).is_some());
+        assert!(cache.get(&k_gen2).is_none());
+        assert_eq!(cache.hits, 1);
+        assert_eq!(cache.misses, 1);
     }
 }

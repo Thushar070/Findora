@@ -1,7 +1,26 @@
 export type ShortcutStatus =
+  | { kind: "disabled" }
   | { kind: "registering" }
   | { kind: "connected"; trigger: string }
   | { kind: "unavailable"; reason: string };
+
+export interface CacheStats {
+  metadata_hits: number;
+  metadata_misses: number;
+  extraction_hits: number;
+  extraction_misses: number;
+  embedding_hits: number;
+  embedding_misses: number;
+  query_hits: number;
+  query_misses: number;
+  query_evictions: number;
+  extraction_cache_rows: number;
+  extraction_cache_bytes: number;
+  embedding_cache_rows: number;
+  embedding_cache_bytes: number;
+  query_cache_entries: number;
+  index_generation: number;
+}
 
 export type ExclusionRuleType =
   | "exact_path"
@@ -53,6 +72,7 @@ export interface ChunkConfig {
 export type ThemePreference = "system" | "dark" | "light";
 
 export interface LauncherSettings {
+  shortcut_enabled: boolean;
   shortcut: string;
   start_hidden: boolean;
   hide_on_blur: boolean;

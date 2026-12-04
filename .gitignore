@@ -3,11 +3,16 @@
 **/target/
 /src-tauri/gen/
 *.rs.bk
+*.deb
 
 # Frontend
+node_modules/
 /frontend/node_modules/
 /frontend/dist/
+/frontend/build/
+.next/
 /frontend/.vite/
+*.tsbuildinfo
 
 # Local models & experiment data (never commit models or local DBs)
 /models/
@@ -18,18 +23,39 @@
 *.db-shm
 *.db-wal
 *.sqlite
+*.sqlite-shm
+*.sqlite-wal
 *.sqlite3
+*.sqlite3-shm
+*.sqlite3-wal
 
-# Environment & secrets
+# Environment, secrets & temporary files
 .env
 .env.*
+.env.local
+.env.*.local
+*.pem
+*.key
+*.p12
+*.pfx
+*.log
+*.tmp
+*.bak
+*.orig
+tmp-findora-*/
 
 # Editor / OS
 .DS_Store
+Thumbs.db
 .idea/
 .vscode/
 *.swp
 *.swo
+
+# Local UI review artifacts
+/ui.png
+/findora-ui-review/
+/findora-ui-review.zip
 
 # Documentation: never commit or push any Markdown file except root README.md
 *.md

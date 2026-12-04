@@ -8,6 +8,9 @@ use std::io::{Cursor, Read};
 use std::path::Path;
 use zip::ZipArchive;
 
+/// Explicit extraction version fingerprint. Bump to invalidate cached extractions on extractor changes.
+pub const EXTRACTOR_VERSION: i64 = 1;
+
 /// Result of extracting text from a single file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtractionOutcome {

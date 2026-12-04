@@ -13,6 +13,7 @@ findora-filesystem = { path = "../findora-filesystem" }
 findora-parse = { path = "../findora-parse" }
 findora-storage = { path = "../findora-storage" }
 inotify = "0.11"
+libc = "0.2"
 
 [dev-dependencies]
 findora-search = { path = "../findora-search" }

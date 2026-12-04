@@ -65,6 +65,7 @@ impl ModelSpec {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ShortcutStatus {
+    Disabled,
     Registering,
     Connected { trigger: String },
     Unavailable { reason: String },
@@ -272,6 +273,7 @@ pub enum ThemePreference {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LauncherSettings {
+    pub shortcut_enabled: bool,
     pub shortcut: String,
     pub start_hidden: bool,
     pub hide_on_blur: bool,
@@ -293,21 +295,22 @@ pub struct LauncherSettings {
 impl Default for LauncherSettings {
     fn default() -> Self {
         Self {
-            shortcut: DEFAULT_SHORTCUT_TRIGGER.to_string(),
+            shortcut_enabled: false,
+            shortcut: String::new(),
             start_hidden: false,
             hide_on_blur: false,
-            hide_after_open: true,
+            hide_after_open: false,
             default_search_mode: SearchMode::Hybrid,
             search_result_limit: 25,
             theme: ThemePreference::System,
             onboarding_completed: false,
             exclusions: ExclusionConfig::default(),
             model_dir: None,
-            expected_model_sha256: Some(DEFAULT_MODEL_ONNX_SHA256.to_string()),
+            expected_model_sha256: None,
             model_profile: ModelProfile::default(),
             embedding_batch_size: 16,
             chunk_config: ChunkConfig::default(),
-            monitoring_enabled: true,
+            monitoring_enabled: false,
             debounce_ms: 250,
         }
     }
@@ -582,6 +585,55 @@ pub struct SearchResponse {
     pub query_time_ms: f64,
 }
 
+/// Detects common desktop or in-app shortcut conflicts and explains them to the user.
+#[must_use]
+pub fn detect_shortcut_conflict(trigger: &str) -> Option<String> {
+    let norm: String = trigger
+        .split('+')
+        .map(|part| part.trim().to_ascii_lowercase())
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("+");
+    if norm.is_empty() {
+        return None;
+    }
+    match norm.as_str() {
+        "ctrl+c" | "ctrl+v" | "ctrl+x" | "ctrl+z" | "ctrl+a" | "ctrl+q" => Some(format!(
+            "\"{trigger}\" conflicts with standard desktop editing/quit shortcuts."
+        )),
+        "alt+f4" | "alt+tab" | "ctrl+alt+delete" | "ctrl+alt+l" | "super" | "meta" => {
+            Some(format!(
+                "\"{trigger}\" is commonly reserved by KDE Plasma / system session controls."
+            ))
+        }
+        "ctrl+k" | "ctrl+t" | "ctrl+enter" | "ctrl+shift+c" | "ctrl+alt+c" | "ctrl+shift+f"
+        | "ctrl+," | "f1" | "escape" | "esc" => Some(format!(
+            "\"{trigger}\" is already used inside Findora for in-app navigation/actions."
+        )),
+        _ => None,
+    }
+}
+
+/// Multi-layer cache hit/miss and size diagnostics.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CacheStats {
+    pub metadata_hits: u64,
+    pub metadata_misses: u64,
+    pub extraction_hits: u64,
+    pub extraction_misses: u64,
+    pub embedding_hits: u64,
+    pub embedding_misses: u64,
+    pub query_hits: u64,
+    pub query_misses: u64,
+    pub query_evictions: u64,
+    pub extraction_cache_rows: i64,
+    pub extraction_cache_bytes: i64,
+    pub embedding_cache_rows: i64,
+    pub embedding_cache_bytes: i64,
+    pub query_cache_entries: usize,
+    pub index_generation: u64,
+}
+
 /// Validates a portal shortcut trigger string (non-empty, ASCII printable, no control chars).
 pub fn validate_shortcut_trigger(trigger: &str) -> Result<(), FindoraError> {
     if trigger.chars().any(|c| c.is_ascii_control()) {
@@ -784,14 +836,39 @@ mod tests {
     }
 
     #[test]
-    fn settings_deserialize_legacy_json_uses_phase7_defaults() {
+    fn settings_deserialize_legacy_json_uses_user_controlled_defaults() {
         let legacy_json = r#"{"shortcut":"ALT+space","start_hidden":true,"hide_on_blur":false}"#;
         let parsed: LauncherSettings = serde_json::from_str(legacy_json).expect("legacy json");
-        assert!(parsed.hide_after_open);
+        assert!(!parsed.shortcut_enabled);
+        assert!(!parsed.hide_after_open);
+        assert!(!parsed.monitoring_enabled);
         assert_eq!(parsed.default_search_mode, SearchMode::Hybrid);
         assert_eq!(parsed.search_result_limit, 25);
         assert_eq!(parsed.theme, ThemePreference::System);
         assert!(!parsed.onboarding_completed);
+    }
+
+    #[test]
+    fn default_settings_disable_global_shortcut_monitoring_and_exclusions() {
+        let d = LauncherSettings::default();
+        assert!(!d.shortcut_enabled);
+        assert!(d.shortcut.is_empty());
+        assert!(!d.monitoring_enabled);
+        assert!(!d.start_hidden);
+        assert!(!d.hide_on_blur);
+        assert!(!d.hide_after_open);
+        assert!(d.model_dir.is_none());
+        assert!(d.expected_model_sha256.is_none());
+        assert!(d.exclusions.rules.is_empty());
+        assert!(d.exclusions.excluded_dirs.is_empty());
+    }
+
+    #[test]
+    fn shortcut_conflict_detection_explains_reserved_and_internal_keys() {
+        assert!(detect_shortcut_conflict("Ctrl+K").is_some());
+        assert!(detect_shortcut_conflict("Alt+F4").is_some());
+        assert!(detect_shortcut_conflict("Ctrl+C").is_some());
+        assert!(detect_shortcut_conflict("CTRL+SHIFT+space").is_none());
     }
 
     #[test]

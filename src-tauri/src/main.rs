@@ -9,20 +9,20 @@ mod scanner;
 use ashpd::desktop::file_chooser::SelectedFiles;
 use embedder::{EmbeddingCoordinator, ModelRuntime, effective_model_profile, resolve_model_dir};
 use findora_common::{
-    ChunkConfig, EmbeddingIndexStats, ExclusionConfig, ExclusionRule, ExtractionConfig,
+    CacheStats, ChunkConfig, EmbeddingIndexStats, ExclusionConfig, ExclusionRule, ExtractionConfig,
     LauncherSettings, ModelProfile, ModelStatus, RootSummary, SearchFilters, SearchMode,
     SearchResponse, ShortcutStatus, SyncStatusPayload, default_database_path,
-    default_settings_path, load_settings, redact_path_for_diagnostics, redact_text_for_diagnostics,
-    save_settings, validate_shortcut_trigger,
+    default_settings_path, detect_shortcut_conflict, load_settings, redact_path_for_diagnostics,
+    redact_text_for_diagnostics, save_settings, validate_shortcut_trigger,
 };
 use findora_filesystem::{ExclusionMatcher, validate_root_candidate};
-use findora_search::execute_hybrid_search;
+use findora_search::{BoundedQueryCache, QueryCacheKey, execute_hybrid_search};
 use findora_storage::Storage;
-use findora_sync::{EmbedBatchFn, SyncContext, WatcherPool, reconcile_root};
+use findora_sync::{EmbedBatchFn, SyncContext, WatcherPool};
 use scanner::ScanCoordinator;
 use serde::Serialize;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow, WindowEvent};
@@ -32,12 +32,15 @@ struct AppState {
     settings_path: PathBuf,
     settings: Mutex<LauncherSettings>,
     shortcut_status: Mutex<ShortcutStatus>,
-    shortcut_tx: watch::Sender<String>,
+    shortcut_tx: watch::Sender<Option<String>>,
     storage: Arc<Mutex<Storage>>,
+    read_storage: Arc<Mutex<Storage>>,
     coordinator: Arc<ScanCoordinator>,
     model: Arc<Mutex<ModelRuntime>>,
     emb_coordinator: Arc<EmbeddingCoordinator>,
     watcher_pool: Arc<Mutex<WatcherPool>>,
+    index_generation: Arc<AtomicU64>,
+    query_cache: Arc<Mutex<BoundedQueryCache>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -77,9 +80,9 @@ fn build_sync_status(
     monitoring_enabled: bool,
 ) -> Result<SyncStatusPayload, String> {
     let db = state
-        .storage
+        .read_storage
         .lock()
-        .map_err(|_| "storage lock poisoned".to_string())?;
+        .map_err(|_| "read storage lock poisoned".to_string())?;
     let roots_list = db.list_roots().map_err(|e| e.to_string())?;
     let pool = state
         .watcher_pool
@@ -146,42 +149,47 @@ fn sync_watchers_to_settings(state: &AppState, settings: &LauncherSettings) -> R
 }
 
 #[tauri::command]
-fn get_launcher_state(state: State<'_, Arc<AppState>>) -> Result<LauncherStatePayload, String> {
-    let settings = state
-        .settings
-        .lock()
-        .map_err(|_| "settings lock poisoned".to_string())?
-        .clone();
-    let shortcut_status = state
-        .shortcut_status
-        .lock()
-        .map_err(|_| "shortcut status lock poisoned".to_string())?
-        .clone();
-    let model_status = state
-        .model
-        .lock()
-        .map_err(|_| "model lock poisoned".to_string())?
-        .status();
-    let (roots, embedding_stats) = {
-        let db = state
-            .storage
+async fn get_launcher_state(state: State<'_, Arc<AppState>>) -> Result<LauncherStatePayload, String> {
+    let st = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let settings = st
+            .settings
             .lock()
-            .map_err(|_| "storage lock poisoned".to_string())?;
-        let roots = db.list_roots().map_err(|e| e.to_string())?;
-        let stats = db
-            .embedding_index_stats(&model_status.model_id, model_status.dimensions)
-            .map_err(|e| e.to_string())?;
-        (roots, stats)
-    };
-    let sync_status = build_sync_status(&state, settings.monitoring_enabled)?;
-    Ok(LauncherStatePayload {
-        settings,
-        shortcut_status,
-        roots,
-        model_status,
-        embedding_stats,
-        sync_status,
+            .map_err(|_| "settings lock poisoned".to_string())?
+            .clone();
+        let shortcut_status = st
+            .shortcut_status
+            .lock()
+            .map_err(|_| "shortcut status lock poisoned".to_string())?
+            .clone();
+        let model_status = st
+            .model
+            .lock()
+            .map_err(|_| "model lock poisoned".to_string())?
+            .status();
+        let (roots, embedding_stats) = {
+            let db = st
+                .read_storage
+                .lock()
+                .map_err(|_| "read storage lock poisoned".to_string())?;
+            let roots = db.list_roots().map_err(|e| e.to_string())?;
+            let stats = db
+                .embedding_index_stats(&model_status.model_id, model_status.dimensions)
+                .map_err(|e| e.to_string())?;
+            (roots, stats)
+        };
+        let sync_status = build_sync_status(&st, settings.monitoring_enabled)?;
+        Ok(LauncherStatePayload {
+            settings,
+            shortcut_status,
+            roots,
+            model_status,
+            embedding_stats,
+            sync_status,
+        })
     })
+    .await
+    .map_err(|e| format!("get_launcher_state task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -195,44 +203,73 @@ fn show_launcher(app: AppHandle) {
 }
 
 #[tauri::command]
-fn update_settings(
-    state: State<'_, Arc<AppState>>,
-    mut new_settings: LauncherSettings,
-) -> Result<LauncherSettings, String> {
-    validate_shortcut_trigger(&new_settings.shortcut).map_err(|e| e.to_string())?;
-    new_settings.search_result_limit = new_settings.search_result_limit.clamp(5, 100);
-    new_settings.debounce_ms = new_settings.debounce_ms.clamp(50, 5_000);
-    new_settings.embedding_batch_size = new_settings.embedding_batch_size.clamp(1, 128);
-
-    let mut guard = state
-        .settings
-        .lock()
-        .map_err(|_| "settings lock poisoned".to_string())?;
-    let shortcut_changed = guard.shortcut != new_settings.shortcut;
-    let watcher_settings_changed = guard.monitoring_enabled != new_settings.monitoring_enabled
-        || guard.debounce_ms != new_settings.debounce_ms
-        || guard.exclusions != new_settings.exclusions;
-    save_settings(&state.settings_path, &new_settings).map_err(|e| e.to_string())?;
-    *guard = new_settings.clone();
-    drop(guard);
-
-    if shortcut_changed {
-        let _ = state.shortcut_tx.send(new_settings.shortcut.clone());
-    }
-    if watcher_settings_changed {
-        sync_watchers_to_settings(&state, &new_settings)?;
-    }
-    Ok(new_settings)
+fn check_shortcut_conflict(trigger: String) -> Option<String> {
+    detect_shortcut_conflict(&trigger)
 }
 
 #[tauri::command]
-fn get_sync_status(state: State<'_, Arc<AppState>>) -> Result<SyncStatusPayload, String> {
-    let monitoring_enabled = state
-        .settings
-        .lock()
-        .map_err(|_| "settings lock poisoned".to_string())?
-        .monitoring_enabled;
-    build_sync_status(&state, monitoring_enabled)
+async fn update_settings(
+    state: State<'_, Arc<AppState>>,
+    mut new_settings: LauncherSettings,
+) -> Result<LauncherSettings, String> {
+    let st = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        if new_settings.shortcut_enabled {
+            validate_shortcut_trigger(&new_settings.shortcut).map_err(|e| e.to_string())?;
+        }
+        new_settings.search_result_limit = new_settings.search_result_limit.clamp(5, 100);
+        new_settings.debounce_ms = new_settings.debounce_ms.clamp(50, 5_000);
+        new_settings.embedding_batch_size = new_settings.embedding_batch_size.clamp(1, 32);
+
+        let mut guard = st
+            .settings
+            .lock()
+            .map_err(|_| "settings lock poisoned".to_string())?;
+        let shortcut_changed = guard.shortcut_enabled != new_settings.shortcut_enabled
+            || guard.shortcut != new_settings.shortcut;
+        let watcher_settings_changed = guard.monitoring_enabled != new_settings.monitoring_enabled
+            || guard.debounce_ms != new_settings.debounce_ms
+            || guard.exclusions != new_settings.exclusions;
+        let exclusions_changed = guard.exclusions != new_settings.exclusions;
+        save_settings(&st.settings_path, &new_settings).map_err(|e| e.to_string())?;
+        *guard = new_settings.clone();
+        drop(guard);
+
+        if exclusions_changed {
+            st.index_generation.fetch_add(1, Ordering::Relaxed);
+        }
+        if shortcut_changed {
+            let next_trig = if new_settings.shortcut_enabled
+                && !new_settings.shortcut.trim().is_empty()
+            {
+                Some(new_settings.shortcut.clone())
+            } else {
+                None
+            };
+            let _ = st.shortcut_tx.send(next_trig);
+        }
+        if watcher_settings_changed {
+            sync_watchers_to_settings(&st, &new_settings)?;
+        }
+        Ok(new_settings)
+    })
+    .await
+    .map_err(|e| format!("update_settings task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn get_sync_status(state: State<'_, Arc<AppState>>) -> Result<SyncStatusPayload, String> {
+    let st = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let monitoring_enabled = st
+            .settings
+            .lock()
+            .map_err(|_| "settings lock poisoned".to_string())?
+            .monitoring_enabled;
+        build_sync_status(&st, monitoring_enabled)
+    })
+    .await
+    .map_err(|e| format!("get_sync_status task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -256,46 +293,54 @@ fn set_monitoring_enabled(
 }
 
 #[tauri::command]
-fn trigger_root_reconcile(state: State<'_, Arc<AppState>>, root_id: i64) -> Result<(), String> {
-    let root = {
-        let db = state
-            .storage
+async fn trigger_root_reconcile(state: State<'_, Arc<AppState>>, root_id: i64) -> Result<(), String> {
+    let st = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = {
+            let db = st
+                .read_storage
+                .lock()
+                .map_err(|_| "read storage lock poisoned".to_string())?;
+            db.get_root(root_id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("root {root_id} not found"))?
+        };
+        if root.paused {
+            return Err("cannot reconcile a paused root; resume it first".to_string());
+        }
+        let settings = st
+            .settings
             .lock()
-            .map_err(|_| "storage lock poisoned".to_string())?;
-        db.get_root(root_id)
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| format!("root {root_id} not found"))?
-    };
-    let settings = state
-        .settings
-        .lock()
-        .map_err(|_| "settings lock poisoned".to_string())?
-        .clone();
-    let ctx = build_sync_context(&state, &settings);
-    let path = PathBuf::from(&root.path);
-    std::thread::Builder::new()
-        .name(format!("findora-reconcile-{root_id}"))
-        .spawn(move || {
-            let stop = AtomicBool::new(false);
-            if let Err(err) = reconcile_root(&ctx, root_id, &path, &stop) {
-                eprintln!("[findora] reconcile failed for root {root_id}: {err}");
-            }
-        })
-        .map_err(|e| format!("failed to spawn reconcile thread: {e}"))?;
-    Ok(())
+            .map_err(|_| "settings lock poisoned".to_string())?
+            .clone();
+        let ctx = build_sync_context(&st, &settings);
+        let path = PathBuf::from(&root.path);
+        scanner::spawn_root_reconcile(
+            Arc::clone(&st.coordinator),
+            ctx,
+            Arc::clone(&st.index_generation),
+            root_id,
+            path,
+        )
+    })
+    .await
+    .map_err(|e| format!("reconcile task failed: {e}"))?
 }
 
 #[tauri::command]
 fn retry_shortcut_registration(state: State<'_, Arc<AppState>>) -> Result<(), String> {
-    let shortcut = state
+    let settings = state
         .settings
         .lock()
-        .map_err(|_| "settings lock poisoned".to_string())?
-        .shortcut
-        .clone();
+        .map_err(|_| "settings lock poisoned".to_string())?;
+    let next = if settings.shortcut_enabled && !settings.shortcut.trim().is_empty() {
+        Some(settings.shortcut.clone())
+    } else {
+        None
+    };
     state
         .shortcut_tx
-        .send(shortcut)
+        .send(next)
         .map_err(|e| format!("failed to trigger shortcut re-registration: {e}"))
 }
 
@@ -321,207 +366,294 @@ async fn pick_folder() -> Result<Option<String>, String> {
 }
 
 #[tauri::command]
-fn list_roots(state: State<'_, Arc<AppState>>) -> Result<Vec<RootSummary>, String> {
-    state
-        .storage
-        .lock()
-        .map_err(|_| "storage lock poisoned".to_string())?
-        .list_roots()
-        .map_err(|e| e.to_string())
+async fn list_roots(state: State<'_, Arc<AppState>>) -> Result<Vec<RootSummary>, String> {
+    let st = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        st.read_storage
+            .lock()
+            .map_err(|_| "read storage lock poisoned".to_string())?
+            .list_roots()
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("list_roots task failed: {e}"))?
 }
 
 #[tauri::command]
-fn add_root(
+async fn add_root(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
     path: String,
 ) -> Result<RootSummary, String> {
-    let existing_paths: Vec<String> = {
-        let db = state
-            .storage
-            .lock()
-            .map_err(|_| "storage lock poisoned".to_string())?;
-        db.list_roots()
+    let st = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let existing_paths: Vec<String> = {
+            let db = st
+                .read_storage
+                .lock()
+                .map_err(|_| "read storage lock poisoned".to_string())?;
+            db.list_roots()
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .map(|r| r.path)
+                .collect()
+        };
+
+        let validated = validate_root_candidate(std::path::Path::new(&path), &existing_paths)
+            .map_err(|e| e.to_string())?;
+
+        let root = {
+            let mut db = st
+                .storage
+                .lock()
+                .map_err(|_| "storage lock poisoned".to_string())?;
+            db.add_root(
+                &validated.display_path,
+                &validated.path_bytes,
+                &validated.display_name,
+            )
             .map_err(|e| e.to_string())?
-            .into_iter()
-            .map(|r| r.path)
-            .collect()
-    };
+        };
+        st.index_generation.fetch_add(1, Ordering::Relaxed);
 
-    let validated = validate_root_candidate(std::path::Path::new(&path), &existing_paths)
-        .map_err(|e| e.to_string())?;
-
-    let root = {
-        let mut db = state
-            .storage
+        let settings = st
+            .settings
             .lock()
-            .map_err(|_| "storage lock poisoned".to_string())?;
-        db.add_root(
-            &validated.display_path,
-            &validated.path_bytes,
-            &validated.display_name,
-        )
-        .map_err(|e| e.to_string())?
-    };
+            .map_err(|_| "settings lock poisoned".to_string())?
+            .clone();
 
-    let settings = state
-        .settings
-        .lock()
-        .map_err(|_| "settings lock poisoned".to_string())?
-        .clone();
+        scanner::spawn_root_scan(
+            app,
+            Arc::clone(&st.coordinator),
+            Arc::clone(&st.storage),
+            Arc::clone(&st.index_generation),
+            root.id,
+            settings.exclusions.clone(),
+        )?;
 
-    scanner::spawn_root_scan(
-        app,
-        Arc::clone(&state.coordinator),
-        Arc::clone(&state.storage),
-        root.id,
-        settings.exclusions.clone(),
-    )?;
+        start_root_watcher_if_enabled(&st, root.id, &root.path, &settings)?;
 
-    start_root_watcher_if_enabled(&state, root.id, &root.path, &settings)?;
-
-    Ok(root)
+        Ok(root)
+    })
+    .await
+    .map_err(|e| format!("add_root task failed: {e}"))?
 }
 
 #[tauri::command]
-fn start_root_scan(
+async fn start_root_scan(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
     root_id: i64,
 ) -> Result<(), String> {
-    let exclusions = state
-        .settings
-        .lock()
-        .map_err(|_| "settings lock poisoned".to_string())?
-        .exclusions
-        .clone();
-
-    scanner::spawn_root_scan(
-        app,
-        Arc::clone(&state.coordinator),
-        Arc::clone(&state.storage),
-        root_id,
-        exclusions,
-    )
-}
-
-#[tauri::command]
-fn pause_root(state: State<'_, Arc<AppState>>, root_id: i64) -> Result<RootSummary, String> {
-    state.coordinator.cancel_if_running(root_id);
-    {
-        let mut pool = state
-            .watcher_pool
+    let st = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let exclusions = st
+            .settings
             .lock()
-            .map_err(|_| "watcher pool lock poisoned".to_string())?;
-        pool.stop_root(root_id);
-    }
-    let mut db = state
-        .storage
-        .lock()
-        .map_err(|_| "storage lock poisoned".to_string())?;
-    db.set_root_paused(root_id, true).map_err(|e| e.to_string())
+            .map_err(|_| "settings lock poisoned".to_string())?
+            .exclusions
+            .clone();
+
+        scanner::spawn_root_scan(
+            app,
+            Arc::clone(&st.coordinator),
+            Arc::clone(&st.storage),
+            Arc::clone(&st.index_generation),
+            root_id,
+            exclusions,
+        )
+    })
+    .await
+    .map_err(|e| format!("start_root_scan task failed: {e}"))?
 }
 
 #[tauri::command]
-fn resume_root(
+async fn pause_root(state: State<'_, Arc<AppState>>, root_id: i64) -> Result<RootSummary, String> {
+    let st = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        st.coordinator.cancel_if_running(root_id);
+        {
+            let mut pool = st
+                .watcher_pool
+                .lock()
+                .map_err(|_| "watcher pool lock poisoned".to_string())?;
+            pool.stop_root(root_id);
+        }
+        let mut db = st
+            .storage
+            .lock()
+            .map_err(|_| "storage lock poisoned".to_string())?;
+        db.set_root_paused(root_id, true).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("pause_root task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn resume_root(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
     root_id: i64,
 ) -> Result<RootSummary, String> {
-    let updated = {
-        let mut db = state
+    let st = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let updated = {
+            let mut db = st
+                .storage
+                .lock()
+                .map_err(|_| "storage lock poisoned".to_string())?;
+            db.set_root_paused(root_id, false)
+                .map_err(|e| e.to_string())?
+        };
+
+        let settings = st
+            .settings
+            .lock()
+            .map_err(|_| "settings lock poisoned".to_string())?
+            .clone();
+
+        if !st.coordinator.is_scanning(root_id) {
+            scanner::spawn_root_scan(
+                app,
+                Arc::clone(&st.coordinator),
+                Arc::clone(&st.storage),
+                Arc::clone(&st.index_generation),
+                root_id,
+                settings.exclusions.clone(),
+            )?;
+        }
+
+        start_root_watcher_if_enabled(&st, updated.id, &updated.path, &settings)?;
+
+        Ok(updated)
+    })
+    .await
+    .map_err(|e| format!("resume_root task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn remove_root(state: State<'_, Arc<AppState>>, root_id: i64) -> Result<(), String> {
+    let st = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        st.coordinator.cancel_if_running(root_id);
+        {
+            let mut pool = st
+                .watcher_pool
+                .lock()
+                .map_err(|_| "watcher pool lock poisoned".to_string())?;
+            pool.stop_root(root_id);
+        }
+        let mut db = st
             .storage
             .lock()
             .map_err(|_| "storage lock poisoned".to_string())?;
-        db.set_root_paused(root_id, false)
-            .map_err(|e| e.to_string())?
-    };
-
-    let settings = state
-        .settings
-        .lock()
-        .map_err(|_| "settings lock poisoned".to_string())?
-        .clone();
-
-    if !state.coordinator.is_scanning(root_id) {
-        scanner::spawn_root_scan(
-            app,
-            Arc::clone(&state.coordinator),
-            Arc::clone(&state.storage),
-            root_id,
-            settings.exclusions.clone(),
-        )?;
-    }
-
-    start_root_watcher_if_enabled(&state, updated.id, &updated.path, &settings)?;
-
-    Ok(updated)
+        db.remove_root(root_id).map_err(|e| e.to_string())?;
+        st.index_generation.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("remove_root task failed: {e}"))?
 }
 
 #[tauri::command]
-fn remove_root(state: State<'_, Arc<AppState>>, root_id: i64) -> Result<(), String> {
-    state.coordinator.cancel_if_running(root_id);
-    {
-        let mut pool = state
-            .watcher_pool
-            .lock()
-            .map_err(|_| "watcher pool lock poisoned".to_string())?;
-        pool.stop_root(root_id);
-    }
-    let mut db = state
-        .storage
-        .lock()
-        .map_err(|_| "storage lock poisoned".to_string())?;
-    db.remove_root(root_id).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn search(
+async fn search(
     state: State<'_, Arc<AppState>>,
     query: String,
     filters: Option<SearchFilters>,
     mode: Option<SearchMode>,
     limit: Option<usize>,
 ) -> Result<SearchResponse, String> {
-    let effective_mode = mode.unwrap_or(SearchMode::Hybrid);
-    let (query_vec, active_model_id) = {
-        let mut rt = state
-            .model
-            .lock()
-            .map_err(|_| "model lock poisoned".to_string())?;
-        let model_id = rt.status().model_id;
-        if effective_mode == SearchMode::SemanticOnly && !rt.is_loaded() {
+    let st = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let effective_mode = mode.unwrap_or(SearchMode::Hybrid);
+        let eff_filters = filters.unwrap_or_default();
+        let eff_limit = limit.unwrap_or(50);
+        let idx_gen = st.index_generation.load(Ordering::Relaxed);
+
+        let (model_id, model_dims, model_loaded) = {
+            let rt = st
+                .model
+                .lock()
+                .map_err(|_| "model lock poisoned".to_string())?;
+            let ms = rt.status();
+            (ms.model_id, ms.dimensions, rt.is_loaded())
+        };
+
+        if effective_mode == SearchMode::SemanticOnly && !model_loaded {
             return Err(
-                "Semantic search is unavailable because no local embedding model is loaded. Switch to Hybrid or Keyword mode, or load a model in Settings → Local AI."
+                "Semantic search is unavailable because no local embedding model is loaded. Switch to Hybrid or Keyword mode, or load a model in Models."
                     .to_string(),
             );
         }
-        let vec = if effective_mode != SearchMode::KeywordOnly && !query.trim().is_empty() {
-            if rt.is_loaded() {
-                Some(rt.embed_query(&query)?)
+
+        let cache_key = QueryCacheKey::from_params(
+            &query,
+            effective_mode,
+            &eff_filters,
+            eff_limit,
+            idx_gen,
+            &model_id,
+            model_dims,
+        );
+
+        if let Ok(mut qc) = st.query_cache.lock()
+            && let Some(cached_resp) = qc.get(&cache_key)
+        {
+            return Ok(cached_resp);
+        }
+
+        let query_vec = if effective_mode != SearchMode::KeywordOnly
+            && !query.trim().is_empty()
+            && model_loaded
+        {
+            let cached_v = st
+                .query_cache
+                .lock()
+                .ok()
+                .and_then(|mut qc| qc.get_query_vec(&query, &model_id, model_dims));
+            if let Some(v) = cached_v {
+                Some(v)
             } else {
-                None
+                let mut rt = st
+                    .model
+                    .lock()
+                    .map_err(|_| "model lock poisoned".to_string())?;
+                if rt.is_loaded() {
+                    let v = rt.embed_query(&query)?;
+                    if let Ok(mut qc) = st.query_cache.lock() {
+                        qc.insert_query_vec(&query, &model_id, model_dims, v.clone());
+                    }
+                    Some(v)
+                } else {
+                    None
+                }
             }
         } else {
             None
         };
-        (vec, model_id)
-    };
 
-    let db = state
-        .storage
-        .lock()
-        .map_err(|_| "storage lock poisoned".to_string())?;
-    execute_hybrid_search(
-        &db,
-        &query,
-        query_vec.as_deref(),
-        &active_model_id,
-        &filters.unwrap_or_default(),
-        effective_mode,
-        limit.unwrap_or(50),
-    )
-    .map_err(|e| e.to_string())
+        let db = st
+            .read_storage
+            .lock()
+            .map_err(|_| "read storage lock poisoned".to_string())?;
+        let resp = execute_hybrid_search(
+            &db,
+            &query,
+            query_vec.as_deref(),
+            &model_id,
+            &eff_filters,
+            effective_mode,
+            eff_limit,
+        )
+        .map_err(|e| e.to_string())?;
+
+        if let Ok(mut qc) = st.query_cache.lock() {
+            qc.insert(cache_key, resp.clone());
+        }
+        Ok(resp)
+    })
+    .await
+    .map_err(|e| format!("search task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -605,13 +737,20 @@ async fn apply_exclusions_and_reconcile(state: State<'_, Arc<AppState>>) -> Resu
     };
     let ctx = build_sync_context(&state, &settings);
     let count = roots.len();
+    let idx_gen = Arc::clone(&state.index_generation);
     tauri::async_runtime::spawn_blocking(move || {
         let stop = AtomicBool::new(false);
         for root in roots {
             if !root.paused {
-                let _ = reconcile_root(&ctx, root.id, std::path::Path::new(&root.path), &stop);
+                let _ = findora_sync::reconcile_root(
+                    &ctx,
+                    root.id,
+                    std::path::Path::new(&root.path),
+                    &stop,
+                );
             }
         }
+        idx_gen.fetch_add(1, Ordering::Relaxed);
     })
     .await
     .map_err(|e| format!("reconcile failed: {e}"))?;
@@ -745,6 +884,10 @@ async fn switch_model_profile(
     }
 
     let _ = app.emit("model-status", &status);
+    state.index_generation.fetch_add(1, Ordering::Relaxed);
+    if let Ok(mut qc) = state.query_cache.lock() {
+        qc.clear();
+    }
     Ok(SwitchModelResponse {
         status,
         needs_reembed,
@@ -777,6 +920,10 @@ fn remove_model_registration(
         save_settings(&state.settings_path, &next).map_err(|e| e.to_string())?;
         *guard = next;
     }
+    state.index_generation.fetch_add(1, Ordering::Relaxed);
+    if let Ok(mut qc) = state.query_cache.lock() {
+        qc.clear();
+    }
     let _ = app.emit("model-status", &status);
     Ok(status)
 }
@@ -789,23 +936,66 @@ fn unload_model(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<Model
         .lock()
         .map_err(|_| "model lock poisoned".to_string())?;
     let status = rt.unload();
+    state.index_generation.fetch_add(1, Ordering::Relaxed);
+    if let Ok(mut qc) = state.query_cache.lock() {
+        qc.clear();
+    }
     let _ = app.emit("model-status", &status);
     Ok(status)
 }
 
 #[tauri::command]
-fn get_embedding_stats(state: State<'_, Arc<AppState>>) -> Result<EmbeddingIndexStats, String> {
-    let st = state
-        .model
-        .lock()
-        .map_err(|_| "model lock poisoned".to_string())?
-        .status();
-    let db = state
-        .storage
-        .lock()
-        .map_err(|_| "storage lock poisoned".to_string())?;
-    db.embedding_index_stats(&st.model_id, st.dimensions)
-        .map_err(|e| e.to_string())
+async fn get_embedding_stats(state: State<'_, Arc<AppState>>) -> Result<EmbeddingIndexStats, String> {
+    let st = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let ms = st
+            .model
+            .lock()
+            .map_err(|_| "model lock poisoned".to_string())?
+            .status();
+        let db = st
+            .read_storage
+            .lock()
+            .map_err(|_| "read storage lock poisoned".to_string())?;
+        db.embedding_index_stats(&ms.model_id, ms.dimensions)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("get_embedding_stats task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn get_cache_stats(state: State<'_, Arc<AppState>>) -> Result<CacheStats, String> {
+    let st = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut stats = {
+            let db = st
+                .read_storage
+                .lock()
+                .map_err(|_| "read storage lock poisoned".to_string())?;
+            db.cache_stats().map_err(|e| e.to_string())?
+        };
+        if let Ok(wdb) = st.storage.lock()
+            && let Ok(ws) = wdb.cache_stats()
+        {
+            stats.metadata_hits = ws.metadata_hits;
+            stats.metadata_misses = ws.metadata_misses;
+            stats.extraction_hits = ws.extraction_hits;
+            stats.extraction_misses = ws.extraction_misses;
+            stats.embedding_hits = ws.embedding_hits;
+            stats.embedding_misses = ws.embedding_misses;
+        }
+        if let Ok(qc) = st.query_cache.lock() {
+            stats.query_hits = qc.hits;
+            stats.query_misses = qc.misses;
+            stats.query_evictions = qc.evictions;
+            stats.query_cache_entries = qc.len();
+        }
+        stats.index_generation = st.index_generation.load(Ordering::Relaxed);
+        Ok(stats)
+    })
+    .await
+    .map_err(|e| format!("get_cache_stats task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -824,6 +1014,7 @@ fn start_embedding_index(
         Arc::clone(&state.emb_coordinator),
         Arc::clone(&state.storage),
         Arc::clone(&state.model),
+        Arc::clone(&state.index_generation),
         settings,
         root_id,
     )
@@ -1070,28 +1261,54 @@ fn main() {
     let storage = Arc::new(Mutex::new(
         Storage::open(&db_path).expect("failed to open Findora SQLite database"),
     ));
+    let read_storage = Arc::new(Mutex::new(
+        Storage::open_read_only(&db_path).expect("failed to open Findora read-only SQLite connection"),
+    ));
     let coordinator = Arc::new(ScanCoordinator::default());
     let emb_coordinator = Arc::new(EmbeddingCoordinator::default());
-    let model_dir = resolve_model_dir(&initial_settings);
     let model_profile = effective_model_profile(&initial_settings);
-    let model = Arc::new(Mutex::new(ModelRuntime::from_profile(
-        &model_dir,
-        &model_profile,
-    )));
-    let (shortcut_tx, shortcut_rx) = watch::channel(initial_settings.shortcut.clone());
+    let has_configured_model = model_profile
+        .model_dir
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    let model = Arc::new(Mutex::new(if has_configured_model {
+        let model_dir = resolve_model_dir(&initial_settings);
+        ModelRuntime::from_profile(&model_dir, &model_profile)
+    } else {
+        ModelRuntime::unconfigured()
+    }));
+    let initial_shortcut = if initial_settings.shortcut_enabled
+        && !initial_settings.shortcut.trim().is_empty()
+    {
+        Some(initial_settings.shortcut.clone())
+    } else {
+        None
+    };
+    let initial_shortcut_status = if initial_shortcut.is_some() {
+        ShortcutStatus::Registering
+    } else {
+        ShortcutStatus::Disabled
+    };
+    let (shortcut_tx, shortcut_rx) = watch::channel(initial_shortcut);
 
     let watcher_pool = Arc::new(Mutex::new(WatcherPool::default()));
+    let index_generation = Arc::new(AtomicU64::new(1));
+    let query_cache = Arc::new(Mutex::new(BoundedQueryCache::new(128)));
 
     let app_state = Arc::new(AppState {
         settings_path,
         settings: Mutex::new(initial_settings.clone()),
-        shortcut_status: Mutex::new(ShortcutStatus::Registering),
+        shortcut_status: Mutex::new(initial_shortcut_status),
         shortcut_tx,
         storage,
+        read_storage,
         coordinator,
         model,
         emb_coordinator,
         watcher_pool,
+        index_generation,
+        query_cache,
     });
 
     let state_for_setup = Arc::clone(&app_state);
@@ -1105,6 +1322,7 @@ fn main() {
             hide_launcher,
             show_launcher,
             update_settings,
+            check_shortcut_conflict,
             retry_shortcut_registration,
             get_sync_status,
             set_monitoring_enabled,
@@ -1128,6 +1346,7 @@ fn main() {
             get_relative_result_path,
             resize_launcher_window,
             export_diagnostics,
+            get_cache_stats,
             get_model_status,
             reload_model,
             test_model_profile,
@@ -1179,15 +1398,18 @@ fn main() {
                         if needs_reconcile {
                             let rec_ctx = ctx.clone();
                             let rec_path = PathBuf::from(&root.path);
-                            let rec_id = root.id;
-                            let _ = std::thread::Builder::new()
-                                .name(format!("findora-startup-reconcile-{rec_id}"))
-                                .spawn(move || {
-                                    let stop = AtomicBool::new(false);
-                                    if let Err(err) = reconcile_root(&rec_ctx, rec_id, &rec_path, &stop) {
-                                        eprintln!("[findora] startup reconcile failed for root {rec_id}: {err}");
-                                    }
-                                });
+                            if let Err(err) = scanner::spawn_root_reconcile(
+                                Arc::clone(&state_for_setup.coordinator),
+                                rec_ctx,
+                                Arc::clone(&state_for_setup.index_generation),
+                                root.id,
+                                rec_path,
+                            ) {
+                                eprintln!(
+                                    "[findora] startup reconcile skipped for root {}: {err}",
+                                    root.id
+                                );
+                            }
                         }
                         pool.start_root(ctx.clone(), root.id, PathBuf::from(&root.path), debounce);
                     }

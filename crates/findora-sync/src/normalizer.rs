@@ -64,6 +64,11 @@ impl RenameCookieTracker {
         }
     }
 
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+
     /// Flushes unmatched `IN_MOVED_FROM` events (e.g. moved outside root) as deletions.
     pub fn drain_expired(&mut self, now: Instant) -> Vec<NormalizedOp> {
         let mut expired = Vec::new();

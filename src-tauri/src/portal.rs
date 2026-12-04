@@ -21,7 +21,7 @@ fn emit_status(
 async fn run_session(
     app: &AppHandle,
     trigger: &str,
-    rx: &mut watch::Receiver<String>,
+    rx: &mut watch::Receiver<Option<String>>,
     on_activate: &(impl Fn(&AppHandle) + Send + Sync),
     on_status: &(impl Fn(ShortcutStatus) + Send + Sync),
 ) -> Result<(), String> {
@@ -92,18 +92,31 @@ async fn run_session(
     Ok(())
 }
 
-/// Runs the Wayland GlobalShortcuts portal loop, reconnecting on portal restart or config updates.
+/// Runs the Wayland GlobalShortcuts portal loop when enabled by the user.
+/// When `rx` holds `None`, no portal session is created and status remains `Disabled`.
 pub async fn run_portal_loop(
     app: AppHandle,
-    mut rx: watch::Receiver<String>,
+    mut rx: watch::Receiver<Option<String>>,
     on_activate: impl Fn(&AppHandle) + Send + Sync + 'static,
     on_status: impl Fn(ShortcutStatus) + Send + Sync + 'static,
 ) {
     loop {
-        let trigger = rx.borrow_and_update().clone();
+        let maybe_trigger = rx
+            .borrow_and_update()
+            .as_ref()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let Some(trigger) = maybe_trigger else {
+            emit_status(&app, ShortcutStatus::Disabled, &on_status);
+            if rx.changed().await.is_err() {
+                break;
+            }
+            continue;
+        };
+
         match run_session(&app, &trigger, &mut rx, &on_activate, &on_status).await {
             Ok(()) => {
-                // Config changed; immediately re-register unless channel closed.
                 if rx.has_changed().is_err() {
                     break;
                 }
@@ -116,7 +129,6 @@ pub async fn run_portal_loop(
                     &on_status,
                 );
 
-                // Wait either for a manual retry/config change or a 10-second backoff.
                 tokio::select! {
                     changed = rx.changed() => {
                         if changed.is_err() {

@@ -1,15 +1,16 @@
 //! SQLite persistence, schema migrations, FTS5 index, and metadata/full-text queries for Findora.
 
 use findora_common::{
-    DEFAULT_MODEL_DIMS, EmbeddingIndexStats, EntryType, FindoraError, RootStatus, RootSummary,
-    SearchFilters, StructuredMatchInfo,
+    CacheStats, DEFAULT_MODEL_DIMS, EmbeddingIndexStats, EntryType, FindoraError, RootStatus,
+    RootSummary, SearchFilters, StructuredMatchInfo,
 };
-use rusqlite::{Connection, OptionalExtension, params, types::Value};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params, types::Value};
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Once;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use zerocopy::IntoBytes;
 
@@ -84,6 +85,54 @@ impl ExtractionStatus {
             Self::Error => "error",
         }
     }
+
+    #[must_use]
+    pub fn from_db(s: &str) -> Self {
+        match s {
+            "ok" => Self::Ok,
+            "unsupported" => Self::Unsupported,
+            "skipped_oversized" => Self::SkippedOversized,
+            _ => Self::Error,
+        }
+    }
+}
+
+/// Cached content extraction payload keyed by content SHA-256 + extractor version + extension.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedExtraction {
+    pub status: ExtractionStatus,
+    pub extracted_text: Option<String>,
+    pub error_message: Option<String>,
+}
+
+/// Batch item for storing extracted content in a single SQLite transaction.
+#[derive(Debug, Clone)]
+pub struct ExtractionBatchItem {
+    pub entry_id: i64,
+    pub root_id: i64,
+    pub status: ExtractionStatus,
+    pub extracted_text: Option<String>,
+    pub source_size: i64,
+    pub source_modified_ts: Option<i64>,
+    pub error_message: Option<String>,
+    pub extractor_version: i64,
+    pub content_sha256: Option<String>,
+    pub extension: String,
+    pub cache_hit: bool,
+}
+
+/// Batch item for storing structured AST/document parse results in a single SQLite transaction.
+#[derive(Debug, Clone)]
+pub struct ParseBatchItem {
+    pub entry_id: i64,
+    pub root_id: i64,
+    pub parser_version: i64,
+    pub source_hash: String,
+    pub status: String,
+    pub error_message: Option<String>,
+    pub symbols: Vec<SymbolInput>,
+    pub relationships: Vec<RelationshipInput>,
+    pub sections: Vec<DocumentSectionInput>,
 }
 
 /// Raw hit returned from metadata search.
@@ -262,6 +311,12 @@ pub struct StructuredSearchHit {
 /// SQLite storage wrapper for roots, entries, extracted content, FTS5, and vectors.
 pub struct Storage {
     conn: Connection,
+    metadata_hits: AtomicU64,
+    metadata_misses: AtomicU64,
+    extraction_hits: AtomicU64,
+    extraction_misses: AtomicU64,
+    embedding_hits: AtomicU64,
+    embedding_misses: AtomicU64,
 }
 
 fn now_unix_secs() -> i64 {
@@ -300,15 +355,52 @@ impl Storage {
         Self::init_conn(conn)
     }
 
+    /// Opens a read-only SQLite connection to `path` for lock-free concurrent WAL reads.
+    /// Assumes the primary read-write `Storage` has already initialized and migrated the database.
+    pub fn open_read_only(path: &Path) -> Result<Self, FindoraError> {
+        ensure_sqlite_vec_registered();
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(map_sqlite_err)?;
+        conn.execute_batch(
+            "PRAGMA query_only = ON;
+             PRAGMA cache_size = -16384;
+             PRAGMA busy_timeout = 5000;",
+        )
+        .map_err(map_sqlite_err)?;
+        Ok(Self {
+            conn,
+            metadata_hits: AtomicU64::new(0),
+            metadata_misses: AtomicU64::new(0),
+            extraction_hits: AtomicU64::new(0),
+            extraction_misses: AtomicU64::new(0),
+            embedding_hits: AtomicU64::new(0),
+            embedding_misses: AtomicU64::new(0),
+        })
+    }
+
     fn init_conn(conn: Connection) -> Result<Self, FindoraError> {
         conn.execute_batch(
             "PRAGMA foreign_keys = ON;
              PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
+             PRAGMA wal_autocheckpoint = 1000;
+             PRAGMA journal_size_limit = 67108864;
+             PRAGMA cache_size = -16384;
              PRAGMA busy_timeout = 5000;",
         )
         .map_err(map_sqlite_err)?;
-        let mut storage = Self { conn };
+        let mut storage = Self {
+            conn,
+            metadata_hits: AtomicU64::new(0),
+            metadata_misses: AtomicU64::new(0),
+            extraction_hits: AtomicU64::new(0),
+            extraction_misses: AtomicU64::new(0),
+            embedding_hits: AtomicU64::new(0),
+            embedding_misses: AtomicU64::new(0),
+        };
         storage.migrate()?;
         Ok(storage)
     }
@@ -608,6 +700,48 @@ impl Storage {
             tx.commit().map_err(map_sqlite_err)?;
         }
 
+        if current < 7 {
+            let tx = self.conn.transaction().map_err(map_sqlite_err)?;
+            tx.execute_batch(
+                "ALTER TABLE entry_contents ADD COLUMN extractor_version INTEGER NOT NULL DEFAULT 1;
+                ALTER TABLE entry_contents ADD COLUMN content_sha256 TEXT;
+                ALTER TABLE entry_parse_state ADD COLUMN content_sha256 TEXT;
+
+                CREATE TABLE IF NOT EXISTS extraction_cache (
+                    content_sha256 TEXT NOT NULL,
+                    extractor_version INTEGER NOT NULL,
+                    extension TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    extracted_text TEXT,
+                    error_message TEXT,
+                    byte_size INTEGER NOT NULL DEFAULT 0,
+                    last_accessed_at INTEGER NOT NULL,
+                    PRIMARY KEY (content_sha256, extractor_version, extension)
+                );
+                CREATE INDEX IF NOT EXISTS idx_extraction_cache_lru
+                    ON extraction_cache(last_accessed_at ASC);
+
+                CREATE TABLE IF NOT EXISTS embedding_cache (
+                    text_hash TEXT NOT NULL,
+                    cache_key TEXT NOT NULL,
+                    dimensions INTEGER NOT NULL,
+                    vector_blob BLOB NOT NULL,
+                    last_accessed_at INTEGER NOT NULL,
+                    PRIMARY KEY (text_hash, cache_key)
+                );
+                CREATE INDEX IF NOT EXISTS idx_embedding_cache_lru
+                    ON embedding_cache(last_accessed_at ASC);",
+            )
+            .map_err(map_sqlite_err)?;
+
+            tx.execute(
+                "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
+                params![7i64, "persistent_multi_layer_cache", now_unix_secs()],
+            )
+            .map_err(map_sqlite_err)?;
+            tx.commit().map_err(map_sqlite_err)?;
+        }
+
         Ok(())
     }
 
@@ -846,6 +980,17 @@ impl Storage {
         }
 
         {
+            let mut check_stmt = tx
+                .prepare_cached(
+                    "SELECT id, entry_type, size_bytes, modified_ts, inode, device_id, scan_gen
+                     FROM entries WHERE root_id = ?1 AND relative_path = ?2",
+                )
+                .map_err(map_sqlite_err)?;
+
+            let mut bump_gen_stmt = tx
+                .prepare_cached("UPDATE entries SET scan_gen = ?1 WHERE id = ?2")
+                .map_err(map_sqlite_err)?;
+
             let mut stmt = tx
                 .prepare_cached(
                     "INSERT INTO entries (
@@ -872,14 +1017,65 @@ impl Storage {
             let mut fts_del = tx
                 .prepare_cached("DELETE FROM entries_fts WHERE rowid = ?1")
                 .map_err(map_sqlite_err)?;
-            let mut fts_ins = tx
+            let mut fts_ins_new = tx
+                .prepare_cached(
+                    "INSERT INTO entries_fts(rowid, name, relative_path, content) VALUES (?1, ?2, ?3, '')",
+                )
+                .map_err(map_sqlite_err)?;
+            let mut fts_ins_upd = tx
                 .prepare_cached(
                     "INSERT INTO entries_fts(rowid, name, relative_path, content)
                      VALUES (?1, ?2, ?3, COALESCE((SELECT extracted_text FROM entry_contents WHERE entry_id = ?1), ''))",
                 )
                 .map_err(map_sqlite_err)?;
 
+            let mut hits: u64 = 0;
+            let mut misses: u64 = 0;
+
+            struct CachedMetaRow {
+                eid: i64,
+                etype: String,
+                sz: i64,
+                mt: Option<i64>,
+                ino: Option<i64>,
+                dev: Option<i64>,
+                old_gen: i64,
+            }
+
             for entry in entries {
+                let cached: Option<CachedMetaRow> = check_stmt
+                    .query_row(params![root_id, entry.relative_path], |r| {
+                        Ok(CachedMetaRow {
+                            eid: r.get(0)?,
+                            etype: r.get(1)?,
+                            sz: r.get(2)?,
+                            mt: r.get(3)?,
+                            ino: r.get(4)?,
+                            dev: r.get(5)?,
+                            old_gen: r.get(6)?,
+                        })
+                    })
+                    .optional()
+                    .map_err(map_sqlite_err)?;
+
+                let was_existing = cached.is_some();
+                if let Some(c) = cached
+                    && c.etype == entry.entry_type.as_str()
+                    && c.sz == entry.size_bytes
+                    && c.mt == entry.modified_ts
+                    && c.ino == entry.inode
+                    && c.dev == entry.device_id
+                {
+                    if c.old_gen != scan_gen {
+                        bump_gen_stmt
+                            .execute(params![scan_gen, c.eid])
+                            .map_err(map_sqlite_err)?;
+                    }
+                    hits += 1;
+                    continue;
+                }
+
+                misses += 1;
                 let entry_id: i64 = stmt
                     .query_row(
                         params![
@@ -901,11 +1097,20 @@ impl Storage {
                     )
                     .map_err(map_sqlite_err)?;
 
-                fts_del.execute(params![entry_id]).map_err(map_sqlite_err)?;
-                fts_ins
-                    .execute(params![entry_id, entry.name, entry.relative_path])
-                    .map_err(map_sqlite_err)?;
+                if was_existing {
+                    fts_del.execute(params![entry_id]).map_err(map_sqlite_err)?;
+                    fts_ins_upd
+                        .execute(params![entry_id, entry.name, entry.relative_path])
+                        .map_err(map_sqlite_err)?;
+                } else {
+                    fts_ins_new
+                        .execute(params![entry_id, entry.name, entry.relative_path])
+                        .map_err(map_sqlite_err)?;
+                }
             }
+
+            self.metadata_hits.fetch_add(hits, Ordering::Relaxed);
+            self.metadata_misses.fetch_add(misses, Ordering::Relaxed);
         }
 
         tx.commit().map_err(map_sqlite_err)?;
@@ -990,45 +1195,222 @@ impl Storage {
         Ok(())
     }
 
-    /// Returns file entries for `root_id` whose content has not yet been extracted or whose metadata changed.
+    /// Returns file entries for `root_id` whose content has not yet been extracted or whose metadata/version changed.
     pub fn entries_needing_extraction(
         &self,
         root_id: i64,
         limit: usize,
     ) -> Result<Vec<ExtractionCandidate>, FindoraError> {
+        self.entries_needing_extraction_versioned(root_id, 1, limit)
+    }
+
+    /// Version-aware extraction candidate query.
+    pub fn entries_needing_extraction_versioned(
+        &self,
+        root_id: i64,
+        extractor_version: i64,
+        limit: usize,
+    ) -> Result<Vec<ExtractionCandidate>, FindoraError> {
+        self.entries_needing_extraction_after(root_id, extractor_version, 0, limit)
+    }
+
+    /// Keyset-paginated (`e.id > after_entry_id`) extraction candidate query for O(N) large-root scans.
+    pub fn entries_needing_extraction_after(
+        &self,
+        root_id: i64,
+        extractor_version: i64,
+        after_entry_id: i64,
+        limit: usize,
+    ) -> Result<Vec<ExtractionCandidate>, FindoraError> {
         let mut stmt = self
             .conn
-            .prepare(
+            .prepare_cached(
                 "SELECT e.id, e.root_id, e.path_bytes, e.name, e.extension, e.size_bytes, e.modified_ts
                  FROM entries e
                  LEFT JOIN entry_contents c ON c.entry_id = e.id
                  WHERE e.root_id = ?1
+                   AND e.id > ?2
                    AND e.entry_type = 'file'
                    AND (
                        c.entry_id IS NULL
+                       OR c.extractor_version != ?3
                        OR c.source_size != e.size_bytes
                        OR c.source_modified_ts IS NOT e.modified_ts
                    )
                  ORDER BY e.id ASC
-                 LIMIT ?2",
+                 LIMIT ?4",
             )
             .map_err(map_sqlite_err)?;
 
         let rows = stmt
-            .query_map(params![root_id, limit as i64], |r| {
-                Ok(ExtractionCandidate {
-                    entry_id: r.get(0)?,
-                    root_id: r.get(1)?,
-                    path_bytes: r.get(2)?,
-                    name: r.get(3)?,
-                    extension: r.get(4)?,
-                    size_bytes: r.get(5)?,
-                    modified_ts: r.get(6)?,
-                })
-            })
+            .query_map(
+                params![root_id, after_entry_id, extractor_version, limit as i64],
+                |r| {
+                    Ok(ExtractionCandidate {
+                        entry_id: r.get(0)?,
+                        root_id: r.get(1)?,
+                        path_bytes: r.get(2)?,
+                        name: r.get(3)?,
+                        extension: r.get(4)?,
+                        size_bytes: r.get(5)?,
+                        modified_ts: r.get(6)?,
+                    })
+                },
+            )
             .map_err(map_sqlite_err)?;
 
         rows.collect::<Result<Vec<_>, _>>().map_err(map_sqlite_err)
+    }
+
+    /// Looks up cached extracted text by content SHA-256, extractor version, and extension.
+    pub fn lookup_extraction_cache(
+        &self,
+        content_sha256: &str,
+        extractor_version: i64,
+        extension: &str,
+    ) -> Result<Option<CachedExtraction>, FindoraError> {
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "SELECT status, extracted_text, error_message
+                 FROM extraction_cache
+                 WHERE content_sha256 = ?1 AND extractor_version = ?2 AND extension = ?3",
+            )
+            .map_err(map_sqlite_err)?;
+        let res = stmt
+            .query_row(
+                params![content_sha256, extractor_version, extension],
+                |r| {
+                    let st: String = r.get(0)?;
+                    Ok(CachedExtraction {
+                        status: ExtractionStatus::from_db(&st),
+                        extracted_text: r.get(1)?,
+                        error_message: r.get(2)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(map_sqlite_err)?;
+        if res.is_some() {
+            self.extraction_hits.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.extraction_misses.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(res)
+    }
+
+    /// Stores a batch of extraction results and updates `entry_contents`, `entries_fts`, and `extraction_cache`
+    /// inside a single SQLite transaction.
+    pub fn store_extraction_results_batch(
+        &mut self,
+        items: &[ExtractionBatchItem],
+    ) -> Result<usize, FindoraError> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.conn.transaction().map_err(map_sqlite_err)?;
+        let now = now_unix_secs();
+        let mut stored = 0usize;
+        {
+            let mut meta_stmt = tx
+                .prepare_cached(
+                    "SELECT e.name, e.relative_path, COALESCE(LENGTH(c.extracted_text), 0)
+                     FROM entries e
+                     LEFT JOIN entry_contents c ON c.entry_id = e.id
+                     WHERE e.id = ?1 AND e.root_id = ?2",
+                )
+                .map_err(map_sqlite_err)?;
+            let mut up_stmt = tx
+                .prepare_cached(
+                    "INSERT INTO entry_contents (
+                        entry_id, root_id, status, extracted_text, source_size, source_modified_ts,
+                        error_message, indexed_at, extractor_version, content_sha256
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                    ON CONFLICT(entry_id) DO UPDATE SET
+                        status = excluded.status,
+                        extracted_text = excluded.extracted_text,
+                        source_size = excluded.source_size,
+                        source_modified_ts = excluded.source_modified_ts,
+                        error_message = excluded.error_message,
+                        indexed_at = excluded.indexed_at,
+                        extractor_version = excluded.extractor_version,
+                        content_sha256 = excluded.content_sha256",
+                )
+                .map_err(map_sqlite_err)?;
+            let mut fts_del = tx
+                .prepare_cached("DELETE FROM entries_fts WHERE rowid = ?1")
+                .map_err(map_sqlite_err)?;
+            let mut fts_ins = tx
+                .prepare_cached(
+                    "INSERT INTO entries_fts(rowid, name, relative_path, content) VALUES (?1, ?2, ?3, ?4)",
+                )
+                .map_err(map_sqlite_err)?;
+            let mut cache_ins = tx
+                .prepare_cached(
+                    "INSERT INTO extraction_cache (
+                        content_sha256, extractor_version, extension, status, extracted_text,
+                        error_message, byte_size, last_accessed_at
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                    ON CONFLICT(content_sha256, extractor_version, extension) DO UPDATE SET
+                        last_accessed_at = excluded.last_accessed_at",
+                )
+                .map_err(map_sqlite_err)?;
+
+            for item in items {
+                let meta: Option<(String, String, i64)> = meta_stmt
+                    .query_row(params![item.entry_id, item.root_id], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    })
+                    .optional()
+                    .map_err(map_sqlite_err)?;
+                let Some((name, relative_path, prev_text_len)) = meta else {
+                    continue;
+                };
+                up_stmt
+                    .execute(params![
+                        item.entry_id,
+                        item.root_id,
+                        item.status.as_str(),
+                        item.extracted_text.as_deref(),
+                        item.source_size,
+                        item.source_modified_ts,
+                        item.error_message.as_deref(),
+                        now,
+                        item.extractor_version,
+                        item.content_sha256.as_deref(),
+                    ])
+                    .map_err(map_sqlite_err)?;
+                let text_ref = item.extracted_text.as_deref().unwrap_or("");
+                if !text_ref.is_empty() || prev_text_len > 0 {
+                    fts_del.execute(params![item.entry_id]).map_err(map_sqlite_err)?;
+                    fts_ins
+                        .execute(params![item.entry_id, name, relative_path, text_ref])
+                        .map_err(map_sqlite_err)?;
+                }
+                if let Some(ref sha) = item.content_sha256 {
+                    let byte_size = item
+                        .extracted_text
+                        .as_ref()
+                        .map(|t| t.len() as i64)
+                        .unwrap_or(0);
+                    cache_ins
+                        .execute(params![
+                            sha,
+                            item.extractor_version,
+                            item.extension,
+                            item.status.as_str(),
+                            item.extracted_text.as_deref(),
+                            item.error_message.as_deref(),
+                            byte_size,
+                            now,
+                        ])
+                        .map_err(map_sqlite_err)?;
+                }
+                stored += 1;
+            }
+        }
+        tx.commit().map_err(map_sqlite_err)?;
+        Ok(stored)
     }
 
     /// Stores extracted content (or extraction status) and updates the FTS5 index transactionally.
@@ -1564,15 +1946,27 @@ impl Storage {
         parser_version: i64,
         limit: usize,
     ) -> Result<Vec<ParseCandidate>, FindoraError> {
+        self.entries_needing_parsing_after(root_id, parser_version, 0, limit)
+    }
+
+    /// Keyset-paginated (`e.id > after_entry_id`) parse candidate query for O(N) large-root scans.
+    pub fn entries_needing_parsing_after(
+        &self,
+        root_id: Option<i64>,
+        parser_version: i64,
+        after_entry_id: i64,
+        limit: usize,
+    ) -> Result<Vec<ParseCandidate>, FindoraError> {
         let mut sql = String::from(
             "SELECT e.id, e.root_id, e.path_bytes, e.name, e.extension, e.size_bytes, e.modified_ts
              FROM entries e
              JOIN roots r ON r.id = e.root_id
              LEFT JOIN entry_parse_state p ON p.entry_id = e.id
              WHERE e.entry_type = 'file'
+               AND e.id > ?
                AND r.paused = 0",
         );
-        let mut bind_vals: Vec<Value> = Vec::new();
+        let mut bind_vals: Vec<Value> = vec![Value::Integer(after_entry_id)];
         if let Some(rid) = root_id {
             sql.push_str(" AND e.root_id = ?");
             bind_vals.push(Value::Integer(rid));
@@ -2503,6 +2897,304 @@ impl Storage {
         tx.commit().map_err(map_sqlite_err)?;
         Ok(reset)
     }
+
+    /// Transactionally replaces structured AST/document parse results for a batch of entries.
+    pub fn replace_entry_structures_batch(
+        &mut self,
+        items: &[ParseBatchItem],
+    ) -> Result<usize, FindoraError> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.conn.transaction().map_err(map_sqlite_err)?;
+        let now = now_unix_secs();
+        let mut stored = 0usize;
+        {
+            let mut exists_stmt = tx
+                .prepare_cached("SELECT id FROM entries WHERE id = ?1 AND root_id = ?2")
+                .map_err(map_sqlite_err)?;
+            let mut del_sym = tx
+                .prepare_cached("DELETE FROM symbols WHERE entry_id = ?1")
+                .map_err(map_sqlite_err)?;
+            let mut del_rel = tx
+                .prepare_cached("DELETE FROM symbol_relationships WHERE entry_id = ?1")
+                .map_err(map_sqlite_err)?;
+            let mut del_sec = tx
+                .prepare_cached("DELETE FROM document_sections WHERE entry_id = ?1")
+                .map_err(map_sqlite_err)?;
+            let mut ins_sym = tx
+                .prepare_cached(
+                    "INSERT INTO symbols (
+                        entry_id, root_id, name, kind, language, parent_symbol,
+                        signature, visibility, doc_comment, start_line, end_line, start_byte, end_byte
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                )
+                .map_err(map_sqlite_err)?;
+            let mut ins_rel = tx
+                .prepare_cached(
+                    "INSERT INTO symbol_relationships (
+                        entry_id, root_id, source_symbol, relationship_kind,
+                        target_name, alias, inferred, start_line
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                )
+                .map_err(map_sqlite_err)?;
+            let mut ins_sec = tx
+                .prepare_cached(
+                    "INSERT INTO document_sections (
+                        entry_id, root_id, heading, heading_level, section_kind,
+                        page_number, start_line, end_line, content_preview
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                )
+                .map_err(map_sqlite_err)?;
+            let mut up_state = tx
+                .prepare_cached(
+                    "INSERT INTO entry_parse_state (
+                        entry_id, root_id, parser_version, source_hash, status, error_message, parsed_at
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                    ON CONFLICT(entry_id) DO UPDATE SET
+                        parser_version = excluded.parser_version,
+                        source_hash = excluded.source_hash,
+                        status = excluded.status,
+                        error_message = excluded.error_message,
+                        parsed_at = excluded.parsed_at",
+                )
+                .map_err(map_sqlite_err)?;
+
+            for item in items {
+                let exists: Option<i64> = exists_stmt
+                    .query_row(params![item.entry_id, item.root_id], |r| r.get(0))
+                    .optional()
+                    .map_err(map_sqlite_err)?;
+                if exists.is_none() {
+                    continue;
+                }
+                del_sym.execute(params![item.entry_id]).map_err(map_sqlite_err)?;
+                del_rel.execute(params![item.entry_id]).map_err(map_sqlite_err)?;
+                del_sec.execute(params![item.entry_id]).map_err(map_sqlite_err)?;
+
+                for s in &item.symbols {
+                    ins_sym
+                        .execute(params![
+                            item.entry_id,
+                            item.root_id,
+                            s.name,
+                            s.kind,
+                            s.language,
+                            s.parent_symbol,
+                            s.signature,
+                            s.visibility,
+                            s.doc_comment,
+                            s.start_line as i64,
+                            s.end_line as i64,
+                            s.start_byte as i64,
+                            s.end_byte as i64,
+                        ])
+                        .map_err(map_sqlite_err)?;
+                }
+                for rel in &item.relationships {
+                    ins_rel
+                        .execute(params![
+                            item.entry_id,
+                            item.root_id,
+                            rel.source_symbol,
+                            rel.relationship_kind,
+                            rel.target_name,
+                            rel.alias,
+                            i64::from(rel.inferred),
+                            rel.start_line as i64,
+                        ])
+                        .map_err(map_sqlite_err)?;
+                }
+                for sec in &item.sections {
+                    ins_sec
+                        .execute(params![
+                            item.entry_id,
+                            item.root_id,
+                            sec.heading,
+                            sec.heading_level as i64,
+                            sec.section_kind,
+                            sec.page_number.map(|p| p as i64),
+                            sec.start_line.map(|l| l as i64),
+                            sec.end_line.map(|l| l as i64),
+                            sec.content_preview,
+                        ])
+                        .map_err(map_sqlite_err)?;
+                }
+                up_state
+                    .execute(params![
+                        item.entry_id,
+                        item.root_id,
+                        item.parser_version,
+                        item.source_hash,
+                        item.status,
+                        item.error_message,
+                        now,
+                    ])
+                    .map_err(map_sqlite_err)?;
+                stored += 1;
+            }
+        }
+        tx.commit().map_err(map_sqlite_err)?;
+        Ok(stored)
+    }
+
+    /// Looks up cached embedding vectors for `(text_hashes, cache_key)`.
+    pub fn lookup_embedding_cache_batch(
+        &self,
+        text_hashes: &[&str],
+        cache_key: &str,
+        expected_dims: usize,
+    ) -> Result<HashMap<String, Vec<f32>>, FindoraError> {
+        let mut found = HashMap::new();
+        if text_hashes.is_empty() {
+            return Ok(found);
+        }
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "SELECT dimensions, vector_blob
+                 FROM embedding_cache
+                 WHERE text_hash = ?1 AND cache_key = ?2",
+            )
+            .map_err(map_sqlite_err)?;
+        for &th in text_hashes {
+            if found.contains_key(th) {
+                self.embedding_hits.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            let row: Option<(i64, Vec<u8>)> = stmt
+                .query_row(params![th, cache_key], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()
+                .map_err(map_sqlite_err)?;
+            if let Some((dims, blob)) = row
+                && dims as usize == expected_dims
+                && blob.len() == expected_dims * std::mem::size_of::<f32>()
+            {
+                let vec: Vec<f32> = blob
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
+                found.insert(th.to_string(), vec);
+                self.embedding_hits.fetch_add(1, Ordering::Relaxed);
+            } else {
+                self.embedding_misses.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        Ok(found)
+    }
+
+    /// Stores computed chunk embeddings in `embedding_cache` keyed by `(text_hash, cache_key)`.
+    pub fn store_embedding_cache_batch(
+        &mut self,
+        entries: &[(&str, &[f32])],
+        cache_key: &str,
+        dimensions: usize,
+    ) -> Result<(), FindoraError> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction().map_err(map_sqlite_err)?;
+        let now = now_unix_secs();
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "INSERT INTO embedding_cache (text_hash, cache_key, dimensions, vector_blob, last_accessed_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(text_hash, cache_key) DO UPDATE SET
+                         last_accessed_at = excluded.last_accessed_at",
+                )
+                .map_err(map_sqlite_err)?;
+            for &(th, vec) in entries {
+                if vec.len() != dimensions {
+                    continue;
+                }
+                stmt.execute(params![th, cache_key, dimensions as i64, vec.as_bytes(), now])
+                    .map_err(map_sqlite_err)?;
+            }
+        }
+        tx.commit().map_err(map_sqlite_err)?;
+        Ok(())
+    }
+
+    /// Enforces bounded LRU eviction on `extraction_cache` and `embedding_cache`.
+    pub fn prune_caches(
+        &mut self,
+        max_extraction_rows: i64,
+        max_embedding_rows: i64,
+    ) -> Result<(usize, usize), FindoraError> {
+        let tx = self.conn.transaction().map_err(map_sqlite_err)?;
+        let ext_count: i64 = tx
+            .query_row("SELECT COUNT(*) FROM extraction_cache", [], |r| r.get(0))
+            .unwrap_or(0);
+        let mut ext_deleted = 0usize;
+        if ext_count > max_extraction_rows {
+            let excess = ext_count - max_extraction_rows;
+            ext_deleted = tx
+                .execute(
+                    "DELETE FROM extraction_cache WHERE rowid IN (
+                        SELECT rowid FROM extraction_cache ORDER BY last_accessed_at ASC LIMIT ?1
+                    )",
+                    params![excess],
+                )
+                .map_err(map_sqlite_err)?;
+        }
+
+        let emb_count: i64 = tx
+            .query_row("SELECT COUNT(*) FROM embedding_cache", [], |r| r.get(0))
+            .unwrap_or(0);
+        let mut emb_deleted = 0usize;
+        if emb_count > max_embedding_rows {
+            let excess = emb_count - max_embedding_rows;
+            emb_deleted = tx
+                .execute(
+                    "DELETE FROM embedding_cache WHERE rowid IN (
+                        SELECT rowid FROM embedding_cache ORDER BY last_accessed_at ASC LIMIT ?1
+                    )",
+                    params![excess],
+                )
+                .map_err(map_sqlite_err)?;
+        }
+        tx.commit().map_err(map_sqlite_err)?;
+        Ok((ext_deleted, emb_deleted))
+    }
+
+    /// Returns persistent and in-flight cache hit/miss and size statistics.
+    pub fn cache_stats(&self) -> Result<CacheStats, FindoraError> {
+        let (ext_rows, ext_bytes): (i64, i64) = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(byte_size), 0) FROM extraction_cache",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap_or((0, 0));
+        let (emb_rows, emb_bytes): (i64, i64) = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(LENGTH(vector_blob)), 0) FROM embedding_cache",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap_or((0, 0));
+
+        Ok(CacheStats {
+            metadata_hits: self.metadata_hits.load(Ordering::Relaxed),
+            metadata_misses: self.metadata_misses.load(Ordering::Relaxed),
+            extraction_hits: self.extraction_hits.load(Ordering::Relaxed),
+            extraction_misses: self.extraction_misses.load(Ordering::Relaxed),
+            embedding_hits: self.embedding_hits.load(Ordering::Relaxed),
+            embedding_misses: self.embedding_misses.load(Ordering::Relaxed),
+            query_hits: 0,
+            query_misses: 0,
+            query_evictions: 0,
+            extraction_cache_rows: ext_rows,
+            extraction_cache_bytes: ext_bytes,
+            embedding_cache_rows: emb_rows,
+            embedding_cache_bytes: emb_bytes,
+            query_cache_entries: 0,
+            index_generation: 0,
+        })
+    }
 }
 
 fn escape_like(input: &str) -> String {
@@ -2579,7 +3271,7 @@ mod tests {
 
         let root_id = {
             let mut db = Storage::open(&db_path).expect("open db");
-            assert_eq!(db.schema_version().expect("version"), 6);
+            assert_eq!(db.schema_version().expect("version"), 7);
 
             let root = db
                 .add_root("/tmp/project_a", b"/tmp/project_a", "project_a")
@@ -3054,7 +3746,7 @@ mod tests {
         }
 
         let upgraded = Storage::open(&db_path).expect("upgrade v1 -> v5");
-        assert_eq!(upgraded.schema_version().expect("version"), 6);
+        assert_eq!(upgraded.schema_version().expect("version"), 7);
         let roots = upgraded.list_roots().expect("roots preserved");
         assert_eq!(roots.len(), 1);
         assert_eq!(roots[0].display_name, "Legacy");
@@ -3112,5 +3804,134 @@ mod tests {
             .expect("fts");
         assert_eq!(fts.len(), 1);
         assert!(db.verify_consistency().expect("clean").is_clean());
+    }
+
+    #[test]
+    fn metadata_cache_skips_fts_reindexing_on_unchanged_warm_scan() {
+        let mut db = Storage::open_in_memory().expect("open");
+        let root = db.add_root("/tmp/mc", b"/tmp/mc", "mc").expect("root");
+        let entry = DiscoveredEntry {
+            relative_path: "a.txt".to_string(),
+            path_bytes: b"/tmp/mc/a.txt".to_vec(),
+            parent_rel_path: String::new(),
+            name: "a.txt".to_string(),
+            extension: Some("txt".to_string()),
+            entry_type: EntryType::File,
+            size_bytes: 42,
+            modified_ts: Some(1000),
+            created_ts: Some(1000),
+            inode: Some(7),
+            device_id: Some(1),
+        };
+
+        let h1 = db.begin_scan(root.id).expect("s1");
+        db.upsert_entries_batch(root.id, h1.scan_gen, std::slice::from_ref(&entry))
+            .expect("u1");
+        let st1 = db.cache_stats().expect("cs1");
+        assert_eq!(st1.metadata_misses, 1);
+        assert_eq!(st1.metadata_hits, 0);
+
+        let h2 = db.begin_scan(root.id).expect("s2");
+        db.upsert_entries_batch(root.id, h2.scan_gen, std::slice::from_ref(&entry))
+            .expect("u2");
+        let st2 = db.cache_stats().expect("cs2");
+        assert_eq!(st2.metadata_hits, 1);
+        assert_eq!(st2.metadata_misses, 1);
+    }
+
+    #[test]
+    fn extraction_and_embedding_caches_hit_invalidate_and_evict_lru() {
+        let mut db = Storage::open_in_memory().expect("open");
+        let root = db.add_root("/tmp/ec", b"/tmp/ec", "ec").expect("root");
+        let entry = DiscoveredEntry {
+            relative_path: "doc.txt".to_string(),
+            path_bytes: b"/tmp/ec/doc.txt".to_vec(),
+            parent_rel_path: String::new(),
+            name: "doc.txt".to_string(),
+            extension: Some("txt".to_string()),
+            entry_type: EntryType::File,
+            size_bytes: 12,
+            modified_ts: Some(100),
+            created_ts: Some(100),
+            inode: Some(9),
+            device_id: Some(1),
+        };
+        let h = db.begin_scan(root.id).expect("scan");
+        db.upsert_entries_batch(root.id, h.scan_gen, &[entry])
+            .expect("upsert");
+        let eid: i64 = db
+            .conn
+            .query_row("SELECT id FROM entries LIMIT 1", [], |r| r.get(0))
+            .expect("eid");
+
+        db.store_extraction_results_batch(&[ExtractionBatchItem {
+            entry_id: eid,
+            root_id: root.id,
+            status: ExtractionStatus::Ok,
+            extracted_text: Some("cached hello world".to_string()),
+            source_size: 12,
+            source_modified_ts: Some(100),
+            error_message: None,
+            extractor_version: 1,
+            content_sha256: Some("sha_abc".to_string()),
+            extension: "txt".to_string(),
+            cache_hit: false,
+        }])
+        .expect("store ext batch");
+
+        // Cache hit on same sha + version
+        let hit = db
+            .lookup_extraction_cache("sha_abc", 1, "txt")
+            .expect("lookup")
+            .expect("hit");
+        assert_eq!(hit.extracted_text.as_deref(), Some("cached hello world"));
+        // Cache miss on bumped extractor version
+        assert!(
+            db.lookup_extraction_cache("sha_abc", 2, "txt")
+                .expect("lookup v2")
+                .is_none()
+        );
+
+        // Embedding cache reuse & model isolation
+        let v = vec![0.25f32; 4];
+        db.store_embedding_cache_batch(&[("th1", v.as_slice()), ("th2", v.as_slice())], "modelA|v1|4", 4)
+            .expect("store emb cache");
+        let got = db
+            .lookup_embedding_cache_batch(&["th1", "th2"], "modelA|v1|4", 4)
+            .expect("lookup emb");
+        assert_eq!(got.len(), 2);
+        let isolated = db
+            .lookup_embedding_cache_batch(&["th1"], "modelB|v1|4", 4)
+            .expect("lookup modelB");
+        assert!(isolated.is_empty());
+
+        // Bounded LRU eviction
+        let (_ext_del, emb_del) = db.prune_caches(10, 1).expect("prune");
+        assert_eq!(emb_del, 1);
+    }
+
+    #[test]
+    fn read_only_connection_reads_concurrently_during_write_tx() {
+        let dir = std::env::temp_dir().join("findora_ro_concurrent_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let db_path = dir.join("test.db");
+
+        let mut rw = Storage::open(&db_path).expect("rw");
+        let root = rw.add_root("/tmp/ro", b"/tmp/ro", "ro").expect("root");
+        let ro = Storage::open_read_only(&db_path).expect("ro");
+
+        let tx = rw.conn.transaction().expect("begin write tx");
+        tx.execute(
+            "UPDATE roots SET file_count = 99 WHERE id = ?1",
+            params![root.id],
+        )
+        .expect("uncommitted write");
+        let roots_from_ro = ro.list_roots().expect("concurrent ro read");
+        assert_eq!(roots_from_ro.len(), 1);
+        assert_eq!(roots_from_ro[0].file_count, 0);
+        tx.commit().expect("commit");
+        let roots_after = ro.list_roots().expect("ro read after commit");
+        assert_eq!(roots_after[0].file_count, 99);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

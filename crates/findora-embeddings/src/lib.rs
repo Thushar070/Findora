@@ -114,14 +114,13 @@ pub fn inspect_model_profile(dir: &Path, profile: &ModelProfile) -> ModelStatus 
         }
     }
 
-    let onnx_bytes = match std::fs::read(dir.join("model.onnx")) {
-        Ok(b) => b,
+    let actual_sha = match chunker::sha256_file_hex(&dir.join("model.onnx")) {
+        Ok(h) => h,
         Err(e) => {
             base.error = Some(format!("failed to read model.onnx: {e}"));
             return base;
         }
     };
-    let actual_sha = chunker::sha256_hex(&onnx_bytes);
     base.installed = true;
     base.sha256 = Some(actual_sha.clone());
 
@@ -196,13 +195,19 @@ impl LocalEmbeddingEngine {
         };
 
         let pooling = resolve_pooling(profile.pooling, &status.model_id);
+        let cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2);
+        let intra_threads = (cpus / 2).clamp(1, 4);
+        let max_len = profile.max_length.clamp(64, 2048);
         let user_model =
             UserDefinedEmbeddingModel::new(onnx_file, tokenizer_files).with_pooling(pooling);
-        let mut model =
-            TextEmbedding::try_new_from_user_defined(user_model, InitOptionsUserDefined::default())
-                .map_err(|e| {
-                    FindoraError::ModelUnavailable(format!("ONNX runtime load failed: {e}"))
-                })?;
+        let init_opts = InitOptionsUserDefined::new()
+            .with_intra_threads(intra_threads)
+            .with_max_length(max_len);
+        let mut model = TextEmbedding::try_new_from_user_defined(user_model, init_opts).map_err(
+            |e| FindoraError::ModelUnavailable(format!("ONNX runtime load failed: {e}")),
+        )?;
 
         // Run a sample inference to verify tensor compatibility and actual output dimensions
         let probe = model
