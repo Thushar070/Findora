@@ -56,25 +56,36 @@ if [[ -z "${DISPLAY:-}" && -z "${WAYLAND_DISPLAY:-}" ]]; then
   fi
 fi
 
+UNSHARE_PREFIX=()
+if unshare -rn true 2>/dev/null; then
+  UNSHARE_PREFIX=(unshare -rn)
+fi
+
 LOG_FILE="$TMP_ROOT/findora.log"
 env -u VITE_DEV_SERVER \
   XDG_CONFIG_HOME="$XDG_CFG" \
   XDG_DATA_HOME="$XDG_DATA" \
   XDG_RUNTIME_DIR="$XDG_RUN" \
-  "${LAUNCH_PREFIX[@]}" unshare -rn "$BIN" >"$LOG_FILE" 2>&1 &
+  "${LAUNCH_PREFIX[@]}" "${UNSHARE_PREFIX[@]}" "$BIN" >"$LOG_FILE" 2>&1 &
 PID=$!
 
-sleep 2
-if ! kill -0 "$PID" 2>/dev/null; then
-  echo "error: packaged binary exited prematurely:" >&2
-  cat "$LOG_FILE" >&2
-  exit 1
-fi
+SOCK="$XDG_RUN/findora-instance.sock"
+for _ in $(seq 1 30); do
+  if [[ -S "$SOCK" ]]; then
+    break
+  fi
+  if ! kill -0 "$PID" 2>/dev/null; then
+    echo "error: packaged binary exited prematurely:" >&2
+    cat "$LOG_FILE" >&2
+    exit 1
+  fi
+  sleep 0.5
+done
 
 echo "[smoke 4/5] Verifying single-instance socket & --activate..."
-SOCK="$XDG_RUN/findora-instance.sock"
 if [[ ! -S "$SOCK" ]]; then
   echo "error: missing single-instance socket $SOCK" >&2
+  cat "$LOG_FILE" >&2
   kill "$PID" 2>/dev/null || true
   exit 1
 fi
